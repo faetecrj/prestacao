@@ -6,6 +6,7 @@ import {
   formatDateBR,
   type AccessLog,
   type AuditLog,
+  type AuthorizedModel,
   type DecreeSettings,
   type NotificationRecord,
   type Submission,
@@ -24,6 +25,7 @@ import {
   recordNotificationDispatch,
   subscribeAllSubmissions,
   subscribeAllUsers,
+  subscribeAuthorizedModels,
   subscribeOwnNotifications,
   subscribeOwnSubmissions,
   syncUserOnSignIn,
@@ -34,6 +36,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { SignedOutLanding } from './components/SignedOutLanding';
 import { Sidebar, type NavTab } from './components/Sidebar';
 import { SubmissionWizard } from './components/SubmissionWizard';
+import { AuthorizedModelsView } from './components/AuthorizedModelsView';
 import { DashboardView } from './components/DashboardView';
 import { SubmissionsReviewView } from './components/SubmissionsReviewView';
 import { UsersAccessView } from './components/UsersAccessView';
@@ -49,6 +52,7 @@ interface ToastState {
 const TAB_TITLES: Record<NavTab, string> = {
   dashboard: 'Painel Gerencial',
   'minha-prestacao': 'Minha Prestação',
+  modelos: 'Modelos Autorizados',
   irregulares: 'Fila de Irregulares',
   processos: 'Todos os Processos',
   usuarios: 'Usuários e Acessos',
@@ -74,6 +78,7 @@ function MainApp() {
 
   const [ownSubmissions, setOwnSubmissions] = useState<Submission[]>([]);
   const [ownNotifications, setOwnNotifications] = useState<NotificationRecord[]>([]);
+  const [authorizedModels, setAuthorizedModels] = useState<AuthorizedModel[]>([]);
   const [allSubmissions, setAllSubmissions] = useState<Submission[]>([]);
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
@@ -147,9 +152,11 @@ function MainApp() {
     if (!uid) return;
     const unsubOwnSubs = subscribeOwnSubmissions(uid, setOwnSubmissions);
     const unsubOwnNotifs = subscribeOwnNotifications(uid, setOwnNotifications);
+    const unsubModels = subscribeAuthorizedModels(setAuthorizedModels);
     return () => {
       unsubOwnSubs();
       unsubOwnNotifs();
+      unsubModels();
     };
   }, [uid]);
 
@@ -194,6 +201,7 @@ function MainApp() {
     setNeedsAuth(true);
     setOwnSubmissions([]);
     setOwnNotifications([]);
+    setAuthorizedModels([]);
     setAllSubmissions([]);
     setAllUsers([]);
     setAuditLogs([]);
@@ -332,8 +340,13 @@ function MainApp() {
 
   if (isCheckingAuth) {
     return (
-      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center gap-3 text-slate-600">
-        <Loader2 className="w-7 h-7 text-faetec-700 animate-spin" />
+      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center gap-4 text-slate-600">
+        <img
+          src="/assets/aistudio/Faetec-2021_00088532_0_7cafa2af.jpg"
+          alt="FAETEC"
+          className="w-40 h-11 object-cover object-center mix-blend-multiply"
+        />
+        <Loader2 className="w-6 h-6 text-faetec-700 animate-spin" />
         <p className="text-sm font-medium">Verificando acesso institucional FAETEC...</p>
       </div>
     );
@@ -355,22 +368,25 @@ function MainApp() {
   const unreadNotifCount = ownNotifications.filter((n) => !n.readByUser).length;
 
   return (
-    <div className="min-h-screen bg-slate-50 flex">
-      <Sidebar
-        user={profile}
-        activeTab={activeTab}
-        onSelect={setActiveTab}
-        onOpenDecree={() => setDecreeOpen(true)}
-        onLogout={() => void handleLogout()}
-        irregularCount={irregularCount}
-        unreadNotifCount={unreadNotifCount}
-        mobileOpen={mobileMenuOpen}
-        onCloseMobile={() => setMobileMenuOpen(false)}
-      />
+    <div className="min-h-screen bg-slate-50 flex print-reset">
+      <div className="no-print">
+        <Sidebar
+          user={profile}
+          activeTab={activeTab}
+          onSelect={setActiveTab}
+          onOpenDecree={() => setDecreeOpen(true)}
+          onLogout={() => void handleLogout()}
+          irregularCount={irregularCount}
+          unreadNotifCount={unreadNotifCount}
+          authorizedModelCount={authorizedModels.filter((m) => m.active).length}
+          mobileOpen={mobileMenuOpen}
+          onCloseMobile={() => setMobileMenuOpen(false)}
+        />
+      </div>
 
-      <div className="flex-1 min-w-0 flex flex-col">
+      <div className="flex-1 min-w-0 flex flex-col print-reset">
         {/* Top Bar */}
-        <header className="h-16 bg-white border-b border-slate-200 px-4 lg:px-8 flex items-center justify-between gap-4 sticky top-0 z-30">
+        <header className="no-print h-16 bg-white border-b border-slate-200 px-4 lg:px-8 flex items-center justify-between gap-4 sticky top-0 z-30">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -409,14 +425,24 @@ function MainApp() {
         </header>
 
         {/* Main Viewport */}
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto print-reset">
           {activeTab === 'minha-prestacao' && (
             <SubmissionWizard
               user={profile}
               settings={settings}
+              authorizedModels={authorizedModels}
               ownSubmissions={ownSubmissions}
               ownNotifications={ownNotifications}
               onRefreshUser={refreshUserStatus}
+              onNotifyToast={showToast}
+            />
+          )}
+
+          {activeTab === 'modelos' && (
+            <AuthorizedModelsView
+              user={profile}
+              settings={settings}
+              models={authorizedModels}
               onNotifyToast={showToast}
             />
           )}

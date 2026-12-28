@@ -22,12 +22,16 @@ export function SignedOutLanding({ onSignIn, isSigningIn, notice }: Props) {
         />
 
         <div className="relative z-10">
-          <div className="flex items-center gap-3 mb-14">
-            <div className="w-10 h-10 rounded-lg bg-white/15 border border-white/25 flex items-center justify-center font-bold text-lg tracking-tight font-display">
-              F
+          <div className="flex flex-wrap items-center gap-4 mb-14">
+            <div className="bg-white rounded-xl px-3.5 py-2 shadow-sm inline-flex items-center justify-center">
+              <img
+                src="/assets/aistudio/Faetec-2021_00088532_0_7cafa2af.jpg"
+                alt="FAETEC"
+                className="w-32 h-9 object-cover object-center"
+              />
             </div>
-            <span className="font-display font-bold text-lg tracking-tight whitespace-nowrap">
-              FAETEC · Cota Tecnológica
+            <span className="font-display font-bold text-lg tracking-tight text-white/95 whitespace-nowrap">
+              Cota Tecnológica
             </span>
           </div>
 

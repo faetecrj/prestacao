@@ -11,11 +11,17 @@ import firebaseConfig from '../../firebase-applet-config.json';
 import { OperationType, isFaetecEmail } from '../types';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const FIRESTORE_DATABASE_ID =
+  ('firestoreDatabaseId' in firebaseConfig &&
+    typeof firebaseConfig.firestoreDatabaseId === 'string' &&
+    firebaseConfig.firestoreDatabaseId) ||
+  'ai-studio-17fc893b-a5b8-452a-b72a-9b226bd189e5';
+export const db = getFirestore(app, FIRESTORE_DATABASE_ID);
 export const auth = getAuth(app);
 
 const provider = new GoogleAuthProvider();
 provider.addScope('https://www.googleapis.com/auth/gmail.send');
+provider.addScope('https://www.googleapis.com/auth/drive.file');
 provider.setCustomParameters({
   prompt: 'select_account',
 });
@@ -120,26 +126,32 @@ export async function googleSignIn(): Promise<{ user: User; accessToken: string 
   }
 }
 
-export async function reauthenticateForGmail(): Promise<string> {
+export async function reauthenticateForGoogleWorkspace(): Promise<string> {
   const result = await signInWithPopup(auth, provider);
   if (!isFaetecEmail(result.user.email)) {
     throw new Error('Selecione sua conta institucional @*.faetec.rj.gov.br.');
   }
   const credential = GoogleAuthProvider.credentialFromResult(result);
   if (!credential?.accessToken) {
-    throw new Error('Não foi possível obter autorização temporária para envio pelo Gmail.');
+    throw new Error('Não foi possível obter autorização temporária para acessar Gmail/Google Drive.');
   }
   cachedAccessToken = credential.accessToken;
   return cachedAccessToken;
 }
 
-export function getCachedGmailToken(): string | null {
+export const reauthenticateForGmail = reauthenticateForGoogleWorkspace;
+
+export function getCachedAccessToken(): string | null {
   return cachedAccessToken;
 }
 
-export function clearCachedGmailToken(): void {
+export const getCachedGmailToken = getCachedAccessToken;
+
+export function clearCachedAccessToken(): void {
   cachedAccessToken = null;
 }
+
+export const clearCachedGmailToken = clearCachedAccessToken;
 
 export async function logout(): Promise<void> {
   cachedAccessToken = null;

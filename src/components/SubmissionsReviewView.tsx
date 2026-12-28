@@ -10,6 +10,9 @@ import {
   FileSpreadsheet,
   AlertTriangle,
   ShieldCheck,
+  ExternalLink,
+  FolderOpen,
+  Trash2,
 } from 'lucide-react';
 import {
   CATEGORY_LABELS,
@@ -22,7 +25,11 @@ import {
   type SubmissionStatus,
   type UserProfile,
 } from '../types';
-import { regularizeSubmissionWithJustification } from '../lib/firestoreService';
+import {
+  deleteSubmissionAndReset,
+  regularizeSubmissionWithJustification,
+} from '../lib/firestoreService';
+import { exportMySubmissionPdf } from '../lib/exportReports';
 
 interface Props {
   mode: 'irregulares' | 'todos';
@@ -53,6 +60,11 @@ export function SubmissionsReviewView({
   const [overrideTarget, setOverrideTarget] = useState<Submission | null>(null);
   const [overrideReason, setOverrideReason] = useState('');
   const [savingOverride, setSavingOverride] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<Submission | null>(null);
+  const [deleteReason, setDeleteReason] = useState('');
+  const [deleting, setDeleting] = useState(false);
+
+  const isAdminMaster = actor.role === 'admin_master';
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -103,6 +115,28 @@ export function SubmissionsReviewView({
       onNotifyToast(msg, 'error');
     } finally {
       setSavingOverride(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await deleteSubmissionAndReset(actor, deleteTarget, settings, deleteReason);
+      onNotifyToast(
+        `Prestação ${deleteTarget.protocol} excluída. O servidor já pode enviar uma nova NF-e.`,
+        'success'
+      );
+      setDeleteTarget(null);
+      setDeleteReason('');
+      if (selectedSub?.id === deleteTarget.id) {
+        setSelectedSub(null);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao excluir prestação.';
+      onNotifyToast(msg, 'error');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -289,6 +323,19 @@ export function SubmissionsReviewView({
                             </button>
                           </>
                         )}
+                        {isAdminMaster && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDeleteTarget(sub);
+                              setDeleteReason('');
+                            }}
+                            title="Excluir prestação para permitir novo envio"
+                            className="p-2 rounded-lg border border-red-200 text-red-700 hover:bg-red-50 cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -373,6 +420,71 @@ export function SubmissionsReviewView({
                 </div>
               )}
 
+              {(selectedSub.manufacturerInfo || selectedSub.manufacturerDatasheetUrl) && (
+                <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-slate-800 text-xs space-y-1.5">
+                  <p className="font-semibold text-slate-900">Informações complementares do fabricante</p>
+                  {selectedSub.manufacturerInfo && (
+                    <p className="whitespace-pre-line text-slate-700">{selectedSub.manufacturerInfo}</p>
+                  )}
+                  {selectedSub.manufacturerDatasheetUrl && (
+                    <a
+                      href={selectedSub.manufacturerDatasheetUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-medium"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Abrir datasheet informado pelo servidor</span>
+                    </a>
+                  )}
+                </div>
+              )}
+
+              {(selectedSub.driveFolderUrl || (selectedSub.driveFiles && selectedSub.driveFiles.length > 0)) && (
+                <div className="p-3.5 rounded-lg bg-faetec-50/60 border border-faetec-700/20 text-xs space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-faetec-900 inline-flex items-center gap-1.5">
+                      <FolderOpen className="w-4 h-4 text-faetec-700" />
+                      <span>Google Drive · prestacao de contas/{(selectedSub.userCpf || '').replace(/\D/g, '') || 'sem_cpf'}</span>
+                    </span>
+                    {selectedSub.driveFolderUrl && (
+                      <a
+                        href={selectedSub.driveFolderUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-semibold"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Abrir pasta</span>
+                      </a>
+                    )}
+                  </div>
+                  {selectedSub.driveFiles && selectedSub.driveFiles.length > 0 && (
+                    <ul className="divide-y divide-faetec-700/10">
+                      {selectedSub.driveFiles.map((f) => (
+                        <li key={f.id} className="py-1.5 flex items-center justify-between gap-2">
+                          <span className="truncate text-slate-800">
+                            {f.name}{' '}
+                            <span className="text-slate-500">
+                              ({f.kind === 'nota_fiscal' ? 'NF-e' : 'Complemento'})
+                            </span>
+                          </span>
+                          <a
+                            href={f.webViewLink}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-medium shrink-0"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span>Abrir</span>
+                          </a>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
               <div>
                 <h4 className="text-xs font-bold text-slate-800 mb-1">Parecer técnico da IA</h4>
                 <p className="text-xs text-slate-600 leading-relaxed">{selectedSub.aiAnalysis.summary}</p>
@@ -398,11 +510,45 @@ export function SubmissionsReviewView({
                 <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
                   {selectedSub.items.map((it, i) => (
                     <div key={i} className="px-3.5 py-2.5 text-xs flex items-start justify-between gap-3">
-                      <div>
+                      <div className="space-y-0.5 min-w-0">
                         <p className="font-semibold text-slate-900">
-                          {it.brandModel || it.description} · {CATEGORY_LABELS[it.category]}
+                          {it.manufacturer && it.model
+                            ? `${it.manufacturer} ${it.model}`
+                            : it.brandModel || it.description}{' '}
+                          · {CATEGORY_LABELS[it.category]}
                         </p>
-                        <p className="text-slate-500 mt-0.5">{it.detectedSpecs || 'Sem especificações extras'}</p>
+                        <p className="text-slate-500">
+                          {it.datasheetSpecs || it.detectedSpecs || 'Sem especificações extras'}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                          {it.approvedByCatalog && (
+                            <span className="font-semibold text-faetec-700">
+                              Aprovado pela lista de autorizados
+                            </span>
+                          )}
+                          {!it.approvedByCatalog && it.datasheetChecked && (
+                            <span
+                              className={`font-semibold ${
+                                it.datasheetCompliant ? 'text-green-700' : 'text-amber-700'
+                              }`}
+                            >
+                              {it.datasheetCompliant
+                                ? 'Datasheet oficial conforme'
+                                : 'Datasheet pendente/não conforme'}
+                            </span>
+                          )}
+                          {it.datasheetUrl && (
+                            <a
+                              href={it.datasheetUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-medium"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              <span>Abrir datasheet</span>
+                            </a>
+                          )}
+                        </div>
                       </div>
                       <span className="font-mono tabular-nums font-semibold shrink-0">
                         {formatBRL(it.totalPrice)}
@@ -425,6 +571,14 @@ export function SubmissionsReviewView({
             </div>
 
             <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex flex-wrap justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => exportMySubmissionPdf(selectedSub)}
+                className="inline-flex items-center gap-2 px-4 py-2 border border-faetec-700/40 bg-white text-faetec-700 text-xs font-semibold rounded-lg hover:bg-faetec-50 cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                <span>PDF (Prestação + NF-e)</span>
+              </button>
               {selectedSub.status !== 'regular' && (
                 <>
                   <button
@@ -447,6 +601,19 @@ export function SubmissionsReviewView({
                     <span>Classificar como Regular</span>
                   </button>
                 </>
+              )}
+              {isAdminMaster && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeleteTarget(selectedSub);
+                    setDeleteReason('');
+                  }}
+                  className="inline-flex items-center gap-2 px-4 py-2 border border-red-200 bg-white text-red-700 text-xs font-semibold rounded-lg hover:bg-red-50 cursor-pointer"
+                >
+                  <Trash2 className="w-4 h-4" />
+                  <span>Excluir prestação</span>
+                </button>
               )}
               <button
                 type="button"
@@ -525,6 +692,74 @@ export function SubmissionsReviewView({
                 className="px-4 py-2 bg-green-700 text-white text-xs font-semibold rounded-lg hover:bg-green-800 disabled:opacity-50 cursor-pointer"
               >
                 {savingOverride ? 'Salvando...' : 'Confirmar Regularização'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Admin Delete Confirmation Modal */}
+      {deleteTarget && isAdminMaster && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-lg overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900">
+                Excluir prestação de contas
+              </h3>
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4 text-sm">
+              <div className="flex items-start gap-2.5 p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-900">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-red-600 mt-0.5" />
+                <span>
+                  O protocolo <strong className="font-mono">{deleteTarget.protocol}</strong> de{' '}
+                  <strong>{deleteTarget.userName}</strong> será excluído permanentemente, a chave da NF-e será liberada e o status do servidor voltará para <strong>Não enviado</strong> para permitir novo envio.
+                </span>
+              </div>
+
+              <div>
+                <label htmlFor="admin-delete-reason" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Justificativa para o histórico de auditoria (opcional)
+                </label>
+                <textarea
+                  id="admin-delete-reason"
+                  rows={3}
+                  maxLength={900}
+                  value={deleteReason}
+                  onChange={(e) => setDeleteReason(e.target.value)}
+                  placeholder="Ex.: Liberação solicitada pelo servidor para envio de NF-e corrigida."
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs focus:outline-none focus:border-faetec-700"
+                />
+              </div>
+            </div>
+
+            <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 border border-slate-300 bg-white text-slate-700 text-xs font-medium rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void handleConfirmDelete()}
+                className="px-4 py-2 bg-red-600 text-white text-xs font-semibold rounded-lg hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+              >
+                {deleting ? 'Excluindo...' : 'Confirmar exclusão'}
               </button>
             </div>
           </div>

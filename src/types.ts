@@ -51,6 +51,8 @@ export interface UserProfile {
 export interface InvoiceItem {
   description: string;
   category: EquipmentCategory;
+  manufacturer?: string;
+  model?: string;
   brandModel: string;
   quantity: number;
   unitPrice: number;
@@ -59,6 +61,13 @@ export interface InvoiceItem {
   detectedSpecs: string;
   eligible: boolean;
   issues: string[];
+  approvedByCatalog?: boolean;
+  catalogMatchId?: string;
+  datasheetChecked?: boolean;
+  datasheetCompliant?: boolean;
+  datasheetUrl?: string;
+  datasheetSpecs?: string;
+  newlyApprovedForCatalog?: boolean;
 }
 
 export interface CheckedRule {
@@ -84,6 +93,53 @@ export interface AiAnalysisResult {
   checkedRules: CheckedRule[];
   confidence: number;
   analyzedAt?: string;
+  datasheetSearchUsed?: boolean;
+  newlyAuthorizedModels?: Array<{
+    manufacturer: string;
+    model: string;
+    category: 'notebook' | 'desktop' | 'tablet';
+    specsSummary: string;
+    datasheetUrl: string;
+  }>;
+}
+
+export type AuthorizedModelSource = 'admin_manual' | 'datasheet_ia';
+
+export interface AuthorizedModel {
+  id: string;
+  manufacturer: string;
+  model: string;
+  normalizedKey: string;
+  category: 'notebook' | 'desktop' | 'tablet';
+  specsSummary: string;
+  datasheetUrl: string;
+  sourceType: AuthorizedModelSource;
+  addedByUid: string;
+  addedByEmail: string;
+  active: boolean;
+  createdAt: Timestamp | string | null;
+  updatedAt: Timestamp | string | null;
+}
+
+export interface DatasheetResearchResult {
+  manufacturer: string;
+  model: string;
+  category: 'notebook' | 'desktop' | 'tablet';
+  compliant: boolean;
+  specsSummary: string;
+  datasheetUrl: string;
+  issues: string[];
+  sourceFound: boolean;
+}
+
+export interface DriveFileEntry {
+  id: string;
+  name: string;
+  mimeType: string;
+  webViewLink: string;
+  kind: 'nota_fiscal' | 'complemento_fabricante';
+  uploadedAt: string;
+  sizeBytes?: number;
 }
 
 export interface Submission {
@@ -131,6 +187,15 @@ export interface Submission {
   fileName: string;
   fileHash: string;
   monthKey: string;
+  driveFolderId?: string;
+  driveFolderUrl?: string;
+  driveFileId?: string;
+  driveFileUrl?: string;
+  driveFileMimeType?: string;
+  driveFiles?: DriveFileEntry[];
+  manufacturerInfo?: string;
+  manufacturerDatasheetUrl?: string;
+  resubmissionCount?: number;
   createdAt: Timestamp | string | null;
   updatedAt: Timestamp | string | null;
 }
@@ -311,4 +376,22 @@ export function computeSubmissionEndDate(startDate: string, days: number): strin
   if (Number.isNaN(base.getTime())) return '2027-05-01';
   base.setUTCDate(base.getUTCDate() + days);
   return base.toISOString().slice(0, 10);
+}
+
+export function normalizeModelKey(manufacturer: string, model: string): string {
+  return `${manufacturer} ${model}`
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .slice(0, 160);
+}
+
+export function makeModelDocId(manufacturer: string, model: string): string {
+  const slug = normalizeModelKey(manufacturer, model)
+    .replace(/\s+/g, '_')
+    .replace(/[^a-z0-9_-]/g, '')
+    .slice(0, 110);
+  return `mod_${slug || Date.now()}`;
 }

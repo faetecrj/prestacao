@@ -62,6 +62,15 @@
         "fileName": { "type": "string", "maxLength": 160 },
         "fileHash": { "type": "string", "maxLength": 80 },
         "monthKey": { "type": "string", "maxLength": 10 },
+        "driveFolderId": { "type": "string", "maxLength": 128 },
+        "driveFolderUrl": { "type": "string", "maxLength": 500 },
+        "driveFileId": { "type": "string", "maxLength": 128 },
+        "driveFileUrl": { "type": "string", "maxLength": 500 },
+        "driveFileMimeType": { "type": "string", "maxLength": 80 },
+        "driveFiles": { "type": "array" },
+        "manufacturerInfo": { "type": "string", "maxLength": 1500 },
+        "manufacturerDatasheetUrl": { "type": "string", "maxLength": 500 },
+        "resubmissionCount": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -154,6 +163,27 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["quotaAmount", "eligibleStartDate", "submissionStartDate", "submissionDeadlineDays", "appealDays", "tabletMinRamGb", "emailTemplateIrregular", "emailTemplatePending", "updatedByEmail", "updatedAt"]
+    },
+    "AuthorizedModel": {
+      "title": "AuthorizedModel",
+      "description": "Catálogo de fabricantes e modelos autorizados (pesquisados via datasheet ou cadastrados por administradores).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "manufacturer": { "type": "string", "maxLength": 100 },
+        "model": { "type": "string", "maxLength": 160 },
+        "normalizedKey": { "type": "string", "maxLength": 180 },
+        "category": { "type": "string", "enum": ["notebook", "desktop", "tablet"] },
+        "specsSummary": { "type": "string", "maxLength": 1000 },
+        "datasheetUrl": { "type": "string", "maxLength": 500 },
+        "sourceType": { "type": "string", "enum": ["admin_manual", "datasheet_ia"] },
+        "addedByUid": { "type": "string", "maxLength": 128 },
+        "addedByEmail": { "type": "string", "maxLength": 200 },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "manufacturer", "model", "normalizedKey", "category", "specsSummary", "datasheetUrl", "sourceType", "addedByUid", "addedByEmail", "active", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -184,6 +214,10 @@
     "/settings/{settingId}": {
       "schema": { "$ref": "#/entities/DecreeSettings" },
       "description": "Configurações oficiais do Decreto Estadual nº 50.585/2026."
+    },
+    "/authorized_models/{modelId}": {
+      "schema": { "$ref": "#/entities/AuthorizedModel" },
+      "description": "Lista oficial de fabricantes e modelos autorizados (manuais ou validados via datasheet)."
     }
   }
 }

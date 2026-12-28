@@ -2,6 +2,7 @@ import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import {
+  CATEGORY_LABELS,
   ROLE_LABELS,
   STATUS_LABELS,
   formatBRL,
@@ -292,5 +293,284 @@ export function exportFullReportPdf(bundle: ExportBundle): void {
     });
   }
 
+  // Append "Minha Prestação" & stored invoice pages for each submission (up to 30)
+  bundle.submissions.slice(0, 30).forEach((sub) => {
+    appendSubmissionDetailAndInvoicePages(doc, sub, sub.previewThumbnail || undefined, true);
+  });
+
   doc.save(`cota-tecnologica-faetec-${getFileStamp()}.pdf`);
 }
+
+function detectJsPdfImageFormat(dataUrl: string): 'JPEG' | 'PNG' | 'WEBP' {
+  if (dataUrl.startsWith('data:image/png')) return 'PNG';
+  if (dataUrl.startsWith('data:image/webp')) return 'WEBP';
+  return 'JPEG';
+}
+
+function sanitizeCpfForPath(cpf: string): string {
+  const digits = (cpf || '').replace(/\D/g, '');
+  return digits.length >= 11 ? digits.slice(0, 11) : digits || 'sem_cpf';
+}
+
+function appendSubmissionDetailAndInvoicePages(
+  doc: jsPDF,
+  sub: Submission,
+  invoiceDataUrl?: string,
+  addFirstPage = false
+): void {
+  if (addFirstPage) {
+    doc.addPage();
+  }
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const margin = 14;
+
+  // Header band
+  doc.setFillColor(11, 78, 162);
+  doc.rect(0, 0, pageWidth, 24, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(13);
+  doc.text('MINHA PRESTAÇÃO DE CONTAS — COTA TECNOLÓGICA FAETEC', margin, 11);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  doc.text(
+    `Decreto Estadual nº 50.585/2026  |  Protocolo: ${sub.protocol}  |  Situação: ${STATUS_LABELS[sub.status]}`,
+    margin,
+    18
+  );
+
+  // Server & Invoice Metadata table
+  autoTable(doc, {
+    startY: 30,
+    head: [['Dados do Servidor', 'Informações da Nota Fiscal (NF-e)']],
+    body: [
+      [
+        `Nome: ${sub.userName}\nE-mail: ${sub.userEmail}\nUnidade: ${sub.domainUnit}\nCPF: ${sub.userCpf || '—'}  |  Matrícula: ${sub.userMatricula || '—'}`,
+        `Emitente: ${sub.issuerName || '—'} (${sub.issuerCnpj || '—'})\nNF-e: ${sub.invoiceNumber || 'S/N'}  |  Emissão: ${formatDateBR(sub.issueDate)}\nChave: ${sub.invoiceAccessKey || 'Não identificada'}\nDestinatário: ${sub.buyerNameOnInvoice || '—'} (${sub.buyerCpfOnInvoice || '—'})`,
+      ],
+    ],
+    theme: 'grid',
+    headStyles: { fillColor: [9, 62, 130], textColor: 255, fontSize: 8.5 },
+    bodyStyles: { fontSize: 8, textColor: [30, 41, 59], cellPadding: 3 },
+    margin: { left: margin, right: margin },
+  });
+
+  let y = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 60) + 6;
+
+  // Financial Strip
+  autoTable(doc, {
+    startY: y,
+    head: [['Valor na NF-e', 'Valor Elegível', 'Compensado (Cota)', 'Diferença a Restituir']],
+    body: [[
+      formatBRL(sub.totalAmount),
+      formatBRL(sub.eligibleAmount),
+      formatBRL(sub.reimbursementAmount),
+      formatBRL(sub.refundDue),
+    ]],
+    theme: 'grid',
+    headStyles: { fillColor: [11, 78, 162], textColor: 255, fontSize: 8 },
+    bodyStyles: { fontSize: 9, fontStyle: 'bold', halign: 'center' },
+    margin: { left: margin, right: margin },
+  });
+
+  y = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 20) + 6;
+
+  // Equipment items
+  doc.setTextColor(15, 23, 42);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.text('Equipamentos Identificados', margin, y);
+
+  autoTable(doc, {
+    startY: y + 2.5,
+    head: [['Fabricante / Modelo', 'Categoria', 'Especificações / Datasheet', 'Valor', 'Status']],
+    body: sub.items.length
+      ? sub.items.map((it) => [
+          it.manufacturer && it.model ? `${it.manufacturer} ${it.model}` : it.brandModel || it.description,
+          CATEGORY_LABELS[it.category],
+          `${it.datasheetSpecs || it.detectedSpecs || '—'}${it.approvedByCatalog ? ' [Aprovado lista oficial]' : it.datasheetCompliant ? ' [Datasheet conforme]' : ''}`,
+          formatBRL(it.totalPrice),
+          it.eligible ? 'Elegível' : 'Irregular',
+        ])
+      : [['—', '—', 'Nenhum item registrado.', '—', '—']],
+    theme: 'striped',
+    headStyles: { fillColor: [9, 62, 130], textColor: 255, fontSize: 7.5 },
+    bodyStyles: { fontSize: 7.2, textColor: [30, 41, 59] },
+    columnStyles: { 3: { halign: 'right' } },
+    margin: { left: margin, right: margin },
+  });
+
+  y = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y + 20) + 6;
+
+  // AI Summary + Manufacturer Supplement + Appeal + Drive path
+  const notesRows: Array<[string, string]> = [
+    ['Parecer da IA', sub.aiAnalysis?.summary || '—'],
+  ];
+  if (sub.aiAnalysis?.issues?.length) {
+    notesRows.push(['Irregularidades', sub.aiAnalysis.issues.join(' | ')]);
+  }
+  if (sub.manufacturerInfo) {
+    notesRows.push(['Complemento do Fabricante', sub.manufacturerInfo]);
+  }
+  if (sub.manufacturerDatasheetUrl) {
+    notesRows.push(['Link Datasheet (Usuário)', sub.manufacturerDatasheetUrl]);
+  }
+  if (sub.appealNotes) {
+    notesRows.push(['Justificativa / Recurso', sub.appealNotes]);
+  }
+  if (sub.manualOverride && sub.overrideReason) {
+    notesRows.push([`Override Manual (${sub.overrideByEmail})`, sub.overrideReason]);
+  }
+  notesRows.push([
+    'Pasta no Google Drive',
+    `prestacao de contas / ${sanitizeCpfForPath(sub.userCpf)}${sub.driveFolderUrl ? `\n${sub.driveFolderUrl}` : ''}`,
+  ]);
+  notesRows.push([
+    'Termo de Adesão (Art. 5º)',
+    sub.termAccepted
+      ? `Aceito digitalmente em ${formatDateTimeBR(sub.termAcceptedAt)}`
+      : 'Pendente',
+  ]);
+
+  autoTable(doc, {
+    startY: Math.min(y, pageHeight - 40),
+    head: [['Campo', 'Detalhamento']],
+    body: notesRows,
+    theme: 'grid',
+    headStyles: { fillColor: [51, 65, 85], textColor: 255, fontSize: 7.5 },
+    bodyStyles: { fontSize: 7.3, textColor: [30, 41, 59] },
+    columnStyles: { 0: { cellWidth: 46, fontStyle: 'bold' } },
+    margin: { left: margin, right: margin },
+  });
+
+  // Dedicated Page: Stored Invoice (NF-e)
+  doc.addPage();
+  doc.setFillColor(11, 78, 162);
+  doc.rect(0, 0, pageWidth, 20, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(12);
+  doc.text(`NOTA FISCAL ARMAZENADA — ${sub.protocol}`, margin, 9.5);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  doc.text(
+    `Servidor: ${sub.userName} (${sub.userCpf || 'CPF não informado'})  |  Pasta Drive: prestacao de contas/${sanitizeCpfForPath(sub.userCpf)}`,
+    margin,
+    15.5
+  );
+
+  let invY = 26;
+  doc.setTextColor(30, 41, 59);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  doc.text(`Arquivo: ${sub.fileName || 'nota-fiscal'}  |  Hash SHA-256: ${(sub.fileHash || '—').slice(0, 48)}`, margin, invY);
+  invY += 5;
+  if (sub.driveFileUrl) {
+    doc.setTextColor(11, 78, 162);
+    doc.textWithLink(`Abrir arquivo original no Google Drive: ${sub.driveFileUrl}`, margin, invY, {
+      url: sub.driveFileUrl,
+    });
+    doc.setTextColor(30, 41, 59);
+    invY += 6;
+  }
+
+  const imageToEmbed = invoiceDataUrl || sub.previewThumbnail || '';
+  if (imageToEmbed && imageToEmbed.startsWith('data:image/')) {
+    try {
+      const format = detectJsPdfImageFormat(imageToEmbed);
+      const props = doc.getImageProperties(imageToEmbed);
+      const maxW = pageWidth - margin * 2;
+      const maxH = pageHeight - invY - margin - 6;
+      const ratio = Math.min(maxW / props.width, maxH / props.height);
+      const renderW = props.width * ratio;
+      const renderH = props.height * ratio;
+      const x = margin + (maxW - renderW) / 2;
+
+      doc.setDrawColor(203, 213, 225);
+      doc.rect(x - 1, invY - 1, renderW + 2, renderH + 2);
+      doc.addImage(imageToEmbed, format, x, invY, renderW, renderH);
+    } catch {
+      doc.setFontSize(9);
+      doc.text(
+        'Não foi possível renderizar a prévia da imagem neste PDF. Consulte o arquivo original no link do Google Drive acima.',
+        margin,
+        invY + 8
+      );
+    }
+  } else {
+    doc.setDrawColor(203, 213, 225);
+    doc.setFillColor(248, 250, 252);
+    doc.roundedRect(margin, invY + 4, pageWidth - margin * 2, 40, 2, 2, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10);
+    doc.text('Comprovante armazenado em formato PDF ou sem prévia de imagem local.', margin + 6, invY + 18);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.5);
+    doc.text(
+      `Consulte o arquivo integral "${sub.fileName || 'nota-fiscal.pdf'}" na pasta Google Drive "prestacao de contas/${sanitizeCpfForPath(sub.userCpf)}".`,
+      margin + 6,
+      invY + 26
+    );
+    if (sub.driveFileUrl) {
+      doc.setTextColor(11, 78, 162);
+      doc.textWithLink(sub.driveFileUrl, margin + 6, invY + 34, { url: sub.driveFileUrl });
+      doc.setTextColor(30, 41, 59);
+    }
+  }
+
+  // List additional files stored in Drive (complementos do fabricante)
+  if (sub.driveFiles && sub.driveFiles.length > 0) {
+    const extraY = pageHeight - 42;
+    if (imageToEmbed && imageToEmbed.startsWith('data:image/')) {
+      // Append cleanly on a footer/reference table on a new page if many files
+      doc.addPage();
+      doc.setFillColor(9, 62, 130);
+      doc.rect(0, 0, pageWidth, 16, 'F');
+      doc.setTextColor(255, 255, 255);
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(10.5);
+      doc.text(`ARQUIVOS ARMAZENADOS NO GOOGLE DRIVE — ${sub.protocol}`, margin, 10.5);
+
+      autoTable(doc, {
+        startY: 22,
+        head: [['Arquivo', 'Tipo', 'Data de Envio', 'Link Google Drive']],
+        body: sub.driveFiles.map((f) => [
+          f.name,
+          f.kind === 'nota_fiscal' ? 'Nota Fiscal' : 'Complemento Fabricante',
+          formatDateTimeBR(f.uploadedAt),
+          f.webViewLink,
+        ]),
+        theme: 'striped',
+        headStyles: { fillColor: [11, 78, 162], textColor: 255, fontSize: 8 },
+        bodyStyles: { fontSize: 7.2, textColor: [30, 41, 59] },
+        margin: { left: margin, right: margin },
+      });
+    } else {
+      autoTable(doc, {
+        startY: Math.min(invY + 52, extraY),
+        head: [['Arquivo no Google Drive', 'Tipo', 'Data de Envio', 'Link']],
+        body: sub.driveFiles.map((f) => [
+          f.name,
+          f.kind === 'nota_fiscal' ? 'Nota Fiscal' : 'Complemento Fabricante',
+          formatDateTimeBR(f.uploadedAt),
+          f.webViewLink,
+        ]),
+        theme: 'striped',
+        headStyles: { fillColor: [11, 78, 162], textColor: 255, fontSize: 8 },
+        bodyStyles: { fontSize: 7.2, textColor: [30, 41, 59] },
+        margin: { left: margin, right: margin },
+      });
+    }
+  }
+}
+
+export function exportMySubmissionPdf(
+  submission: Submission,
+  invoiceDataUrl?: string
+): void {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  appendSubmissionDetailAndInvoicePages(doc, submission, invoiceDataUrl, false);
+  doc.save(`minha-prestacao-${submission.protocol}-${getFileStamp()}.pdf`);
+}
+

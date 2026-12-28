@@ -128,7 +128,11 @@ service cloud.firestore {
           'items', 'aiAnalysis', 'termAccepted', 'termAcceptedAt',
           'manualOverride', 'overrideReason', 'overrideByEmail', 'overrideAt',
           'notifiedAt', 'notifiedCount', 'appealDeadline', 'appealNotes',
-          'previewThumbnail', 'fileName', 'fileHash', 'monthKey', 'createdAt', 'updatedAt'
+          'previewThumbnail', 'fileName', 'fileHash', 'monthKey',
+          'driveFolderId', 'driveFolderUrl', 'driveFileId', 'driveFileUrl',
+          'driveFileMimeType', 'driveFiles', 'manufacturerInfo',
+          'manufacturerDatasheetUrl', 'resubmissionCount',
+          'createdAt', 'updatedAt'
         ])
         && isValidId(data.id)
         && isValidOptionalString(data.protocol, 40)
@@ -167,6 +171,15 @@ service cloud.firestore {
         && isValidOptionalString(data.fileName, 160)
         && isValidOptionalString(data.fileHash, 80)
         && isValidOptionalString(data.monthKey, 10)
+        && (!('driveFolderId' in data) || isValidOptionalString(data.driveFolderId, 128))
+        && (!('driveFolderUrl' in data) || isValidOptionalString(data.driveFolderUrl, 500))
+        && (!('driveFileId' in data) || isValidOptionalString(data.driveFileId, 128))
+        && (!('driveFileUrl' in data) || isValidOptionalString(data.driveFileUrl, 500))
+        && (!('driveFileMimeType' in data) || isValidOptionalString(data.driveFileMimeType, 80))
+        && (!('driveFiles' in data) || (data.driveFiles is list && data.driveFiles.size() <= 12 && (data.driveFiles.size() == 0 || data.driveFiles[0] is map)))
+        && isValidOptionalString(data.get('manufacturerInfo', ''), 1500)
+        && isValidOptionalString(data.get('manufacturerDatasheetUrl', ''), 500)
+        && (data.get('resubmissionCount', 0) is number && data.get('resubmissionCount', 0) >= 0 && data.get('resubmissionCount', 0) <= 100)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -268,6 +281,32 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidAuthorizedModelData(data) {
+      return data.keys().hasAll([
+          'id', 'manufacturer', 'model', 'normalizedKey', 'category',
+          'specsSummary', 'datasheetUrl', 'sourceType', 'addedByUid',
+          'addedByEmail', 'active', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'manufacturer', 'model', 'normalizedKey', 'category',
+          'specsSummary', 'datasheetUrl', 'sourceType', 'addedByUid',
+          'addedByEmail', 'active', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidOptionalString(data.manufacturer, 100) && data.manufacturer.size() >= 1
+        && isValidOptionalString(data.model, 160) && data.model.size() >= 1
+        && isValidOptionalString(data.normalizedKey, 180) && data.normalizedKey.size() >= 1
+        && data.category in ['notebook', 'desktop', 'tablet']
+        && isValidOptionalString(data.specsSummary, 1000)
+        && isValidOptionalString(data.datasheetUrl, 500)
+        && data.sourceType in ['admin_manual', 'datasheet_ia']
+        && isValidId(data.addedByUid)
+        && isFaetecEmailString(data.addedByEmail)
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // /users/{userId}
     // -------------------------------------------------------------------------
@@ -306,8 +345,8 @@ service cloud.firestore {
             ])
             && (
               incoming().submissionStatus == existing().submissionStatus
-              || incoming().submissionStatus in ['pendente', 'em_analise', 'irregular', 'recurso']
-              || (existing().submissionStatus == 'nao_enviado' && incoming().submissionStatus == 'regular')
+              || incoming().submissionStatus in ['nao_enviado', 'pendente', 'em_analise', 'irregular', 'recurso']
+              || (incoming().submissionStatus == 'regular' && (existing().submissionStatus == 'nao_enviado' || isAdminMaster()))
             )
           )
           // Admin Master role management (cannot demote permanent bootstrap admin!)
@@ -367,23 +406,35 @@ service cloud.firestore {
               'notifiedAt', 'notifiedCount', 'appealDeadline', 'updatedAt', 'reimbursementAmount', 'refundDue'
             ])
           )
-          // Owner appeal / complementary document submission (only when irregular or recurso)
+          // Owner resubmission / appeal / manufacturer supplement (cannot self-promote to regular)
           || (existing().userId == request.auth.uid
-            && existing().status in ['irregular', 'recurso', 'pendente']
             && incoming().manualOverride == existing().manualOverride
             && incoming().overrideReason == existing().overrideReason
             && incoming().overrideByEmail == existing().overrideByEmail
-            && incoming().status in ['recurso', 'em_analise', 'irregular']
+            && (
+              incoming().status == existing().status
+              || incoming().status in ['recurso', 'em_analise', 'irregular']
+            )
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'status', 'appealNotes', 'invoiceNumber', 'invoiceAccessKey', 'issuerName', 'issuerCnpj',
               'issueDate', 'buyerNameOnInvoice', 'buyerCpfOnInvoice', 'totalAmount', 'eligibleAmount',
               'reimbursementAmount', 'refundDue', 'items', 'aiAnalysis', 'previewThumbnail',
-              'fileName', 'fileHash', 'updatedAt'
+              'fileName', 'fileHash', 'driveFolderId', 'driveFolderUrl', 'driveFileId',
+              'driveFileUrl', 'driveFileMimeType', 'driveFiles', 'manufacturerInfo',
+              'manufacturerDatasheetUrl', 'resubmissionCount', 'updatedAt'
             ])
           )
         );
 
-      allow delete: if false;
+      allow delete: if isFaetecUser()
+        && isValidId(submissionId)
+        && (
+          isAdminMaster()
+          || (
+            existing().userId == request.auth.uid
+            && request.time <= existing().createdAt + duration.value(48, 'h')
+          )
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -398,8 +449,16 @@ service cloud.firestore {
         && incoming().keyId == keyId
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time;
-      allow update: if false;
-      allow delete: if isAdminMaster() && isValidId(keyId);
+      allow update: if isFaetecUser()
+        && isValidId(keyId)
+        && isValidInvoiceRegistryData(incoming())
+        && incoming().keyId == existing().keyId
+        && incoming().ownerId == existing().ownerId
+        && (existing().ownerId == request.auth.uid || isAdminMaster())
+        && incoming().createdAt == request.time;
+      allow delete: if isFaetecUser()
+        && isValidId(keyId)
+        && (isAdminMaster() || existing().ownerId == request.auth.uid);
     }
 
     // -------------------------------------------------------------------------
@@ -472,6 +531,30 @@ service cloud.firestore {
         && incoming().updatedByEmail.lower() == request.auth.token.email.lower()
         && incoming().updatedAt == request.time;
       allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /authorized_models/{modelId}
+    // -------------------------------------------------------------------------
+    match /authorized_models/{modelId} {
+      allow get: if isFaetecUser() && isValidId(modelId);
+      allow list: if isFaetecUser();
+      allow create: if isFaetecUser()
+        && isValidId(modelId)
+        && isValidAuthorizedModelData(incoming())
+        && incoming().id == modelId
+        && incoming().addedByUid == request.auth.uid
+        && incoming().addedByEmail.lower() == request.auth.token.email.lower()
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isStaff() || incoming().sourceType == 'datasheet_ia');
+      allow update: if isStaff()
+        && isValidId(modelId)
+        && isValidAuthorizedModelData(incoming())
+        && incoming().id == existing().id
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isStaff() && isValidId(modelId);
     }
   }
 }

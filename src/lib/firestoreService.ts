@@ -4,6 +4,7 @@ import {
   getDoc,
   setDoc,
   updateDoc,
+  deleteDoc,
   writeBatch,
   serverTimestamp,
   collection,
@@ -20,11 +21,17 @@ import {
   DEFAULT_DECREE_SETTINGS,
   OperationType,
   PERMANENT_ADMIN_EMAIL,
+  computeSubmissionEndDate,
   extractDomainUnit,
+  makeModelDocId,
+  normalizeModelKey,
   type AccessLog,
   type AiAnalysisResult,
   type AuditLog,
+  type AuthorizedModel,
+  type AuthorizedModelSource,
   type DecreeSettings,
+  type DriveFileEntry,
   type InvoiceItem,
   type NotificationRecord,
   type NotificationType,
@@ -34,14 +41,57 @@ import {
   type UserRole,
 } from '../types';
 
+const utf8Encoder = new TextEncoder();
+
 function clamp(str: string | undefined | null, max: number): string {
   if (!str) return '';
-  return String(str).slice(0, max);
+  let result = String(str).slice(0, max);
+  while (result.length > 0 && utf8Encoder.encode(result).length > max) {
+    result = result.slice(0, -1);
+  }
+  return result;
 }
 
 function makeSafeId(prefix: string): string {
   const rand = Math.random().toString(36).slice(2, 10);
   return `${prefix}_${Date.now()}_${rand}`.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 120);
+}
+
+function sanitizeSubmissionItem(it: InvoiceItem): InvoiceItem {
+  return {
+    description: clamp(it.description, 240),
+    category: it.category,
+    manufacturer: clamp(it.manufacturer, 100),
+    model: clamp(it.model, 160),
+    brandModel: clamp(it.brandModel, 160),
+    quantity: Math.max(1, Number(it.quantity) || 1),
+    unitPrice: Math.max(0, Number(it.unitPrice) || 0),
+    totalPrice: Math.max(0, Number(it.totalPrice) || 0),
+    warrantyMonths: Math.max(0, Number(it.warrantyMonths) || 0),
+    detectedSpecs: clamp(it.detectedSpecs, 400),
+    eligible: Boolean(it.eligible),
+    issues: (it.issues || []).slice(0, 10).map((s) => clamp(s, 240)),
+    approvedByCatalog: Boolean(it.approvedByCatalog),
+    catalogMatchId: clamp(it.catalogMatchId, 128),
+    datasheetChecked: Boolean(it.datasheetChecked),
+    datasheetCompliant: Boolean(it.datasheetCompliant),
+    datasheetUrl: clamp(it.datasheetUrl, 500),
+    datasheetSpecs: clamp(it.datasheetSpecs, 950),
+    newlyApprovedForCatalog: Boolean(it.newlyApprovedForCatalog),
+  };
+}
+
+function sanitizeDriveFiles(list?: DriveFileEntry[]): DriveFileEntry[] {
+  if (!list || !Array.isArray(list)) return [];
+  return list.slice(0, 12).map((f) => ({
+    id: clamp(f.id, 128),
+    name: clamp(f.name, 160),
+    mimeType: clamp(f.mimeType, 80),
+    webViewLink: clamp(f.webViewLink, 500),
+    kind: f.kind === 'complemento_fabricante' ? 'complemento_fabricante' : 'nota_fiscal',
+    uploadedAt: clamp(f.uploadedAt || new Date().toISOString(), 40),
+    sizeBytes: Math.max(0, Number(f.sizeBytes) || 0),
+  }));
 }
 
 export function normalizeInvoiceKey(accessKey: string, issuerCnpj: string, invoiceNumber: string): string {
@@ -321,11 +371,59 @@ export interface CreateSubmissionPayload {
   previewThumbnail: string;
   fileName: string;
   fileHash: string;
+  driveFolderId?: string;
+  driveFolderUrl?: string;
+  driveFileId?: string;
+  driveFileUrl?: string;
+  driveFileMimeType?: string;
+  driveFiles?: DriveFileEntry[];
+  manufacturerInfo?: string;
+  manufacturerDatasheetUrl?: string;
+}
+
+export function computeEligibleAmountWithTaxes(
+  items: InvoiceItem[],
+  invoiceTotalAmount: number
+): number {
+  const totalInv = Math.max(0, Number(invoiceTotalAmount) || 0);
+  const eligibleItems = items.filter((i) => i.eligible && i.category !== 'nao_permitido');
+  const eligibleSum = eligibleItems.reduce((sum, i) => sum + (Number(i.totalPrice) || 0), 0);
+  const allItemsSum = items.reduce((sum, i) => sum + (Number(i.totalPrice) || 0), 0);
+  const hasDisallowed = items.some((i) => !i.eligible || i.category === 'nao_permitido');
+
+  if (eligibleItems.length === 0) return 0;
+  // When all items are eligible, never drop ICMS/IPI/ST/taxes included in the NF-e total
+  if (!hasDisallowed && totalInv > eligibleSum) {
+    return totalInv;
+  }
+  // When mixed with non-eligible items, proportionally keep taxes on eligible items
+  if (totalInv > allItemsSum && allItemsSum > 0) {
+    const taxDelta = totalInv - allItemsSum;
+    return Number((eligibleSum + taxDelta * (eligibleSum / allItemsSum)).toFixed(2));
+  }
+  return eligibleSum;
 }
 
 export async function createSubmission(payload: CreateSubmissionPayload): Promise<Submission> {
-  const { user, cpf, matricula, analysis, items, quotaAmount, previewThumbnail, fileName, fileHash } =
-    payload;
+  const {
+    user,
+    cpf,
+    matricula,
+    analysis,
+    items,
+    quotaAmount,
+    previewThumbnail,
+    fileName,
+    fileHash,
+    driveFolderId = '',
+    driveFolderUrl = '',
+    driveFileId = '',
+    driveFileUrl = '',
+    driveFileMimeType = '',
+    driveFiles = [],
+    manufacturerInfo = '',
+    manufacturerDatasheetUrl = '',
+  } = payload;
 
   const keyId = normalizeInvoiceKey(
     analysis.invoiceAccessKey,
@@ -348,15 +446,22 @@ export async function createSubmission(payload: CreateSubmissionPayload): Promis
     }
   }
 
-  const eligibleAmount = items
-    .filter((i) => i.eligible && i.category !== 'nao_permitido')
-    .reduce((sum, i) => sum + (Number(i.totalPrice) || 0), 0);
-  const totalAmount = Number(analysis.totalAmount) || eligibleAmount;
-  const reimbursementAmount = Math.min(Math.max(0, eligibleAmount), quotaAmount);
-  const refundDue = Math.max(0, quotaAmount - reimbursementAmount);
+  const safeQuota = Math.min(5000, Math.max(0, Number(quotaAmount) || 5000));
+  const eligibleAmount = computeEligibleAmountWithTaxes(items, Number(analysis.totalAmount) || 0);
+  const totalAmount = Math.max(Number(analysis.totalAmount) || 0, eligibleAmount);
+  const reimbursementAmount = Math.min(Math.max(0, eligibleAmount), safeQuota);
+  const refundDue = Math.max(0, safeQuota - reimbursementAmount);
 
+  const hasEligibleItem = items.some((i) => i.eligible && i.category !== 'nao_permitido');
+  const hasDisqualifiedEquipment = items.some((i) => i.category !== 'nao_permitido' && !i.eligible);
+  const hasRuleFailure = (analysis.checkedRules || []).some((r) => r.status === 'falha');
   const status: SubmissionStatus =
-    analysis.recommendedStatus === 'regular' && analysis.issues.length === 0
+    analysis.issues.length === 0 &&
+    hasEligibleItem &&
+    !hasDisqualifiedEquipment &&
+    !hasRuleFailure &&
+    (analysis.recommendedStatus === 'regular' ||
+      (eligibleAmount > safeQuota && analysis.recommendedStatus !== 'irregular'))
       ? 'regular'
       : analysis.recommendedStatus === 'em_analise'
         ? 'em_analise'
@@ -369,18 +474,7 @@ export async function createSubmission(payload: CreateSubmissionPayload): Promis
 
   const subId = makeSafeId('sub');
   const protocol = makeProtocol();
-  const safeItems = items.slice(0, 10).map((it) => ({
-    description: clamp(it.description, 240),
-    category: it.category,
-    brandModel: clamp(it.brandModel, 160),
-    quantity: Math.max(1, Number(it.quantity) || 1),
-    unitPrice: Math.max(0, Number(it.unitPrice) || 0),
-    totalPrice: Math.max(0, Number(it.totalPrice) || 0),
-    warrantyMonths: Math.max(0, Number(it.warrantyMonths) || 0),
-    detectedSpecs: clamp(it.detectedSpecs, 400),
-    eligible: Boolean(it.eligible),
-    issues: (it.issues || []).slice(0, 10).map((s) => clamp(s, 240)),
-  }));
+  const safeItems = items.slice(0, 10).map(sanitizeSubmissionItem);
 
   const docData = {
     id: subId,
@@ -431,33 +525,138 @@ export async function createSubmission(payload: CreateSubmissionPayload): Promis
     fileName: clamp(fileName, 160),
     fileHash: clamp(fileHash, 80),
     monthKey,
+    driveFolderId: clamp(driveFolderId, 128),
+    driveFolderUrl: clamp(driveFolderUrl, 500),
+    driveFileId: clamp(driveFileId, 128),
+    driveFileUrl: clamp(driveFileUrl, 500),
+    driveFileMimeType: clamp(driveFileMimeType, 80),
+    driveFiles: sanitizeDriveFiles(driveFiles),
+    manufacturerInfo: clamp(manufacturerInfo, 1500),
+    manufacturerDatasheetUrl: clamp(manufacturerDatasheetUrl, 500),
+    resubmissionCount: 0,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
 
+  // Step 1: Create submission document
+  let savedWithoutOptionalDriveFields = false;
   try {
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'submissions', subId), docData);
+    await setDoc(doc(db, 'submissions', subId), docData);
+  } catch (error) {
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    const isPermErr =
+      rawMsg.toLowerCase().includes('permission') ||
+      (error && typeof error === 'object' && 'code' in error && (error as { code?: unknown }).code === 'permission-denied');
 
-    if (keyId) {
-      batch.set(doc(db, 'invoice_registry', keyId), {
+    if (isPermErr) {
+      const {
+        driveFolderId: _dfi,
+        driveFolderUrl: _dfu,
+        driveFileId: _fid,
+        driveFileUrl: _furl,
+        driveFileMimeType: _fmime,
+        driveFiles: _dfiles,
+        manufacturerInfo: _minfo,
+        manufacturerDatasheetUrl: _murl,
+        resubmissionCount: _rcnt,
+        ...coreDocData
+      } = docData;
+      try {
+        await setDoc(doc(db, 'submissions', subId), coreDocData);
+        savedWithoutOptionalDriveFields = true;
+        console.warn(
+          'Submission saved using 38 core fields (deployed rules rejected optional Drive/resubmission fields):',
+          { subId, keyCount: Object.keys(coreDocData).length }
+        );
+      } catch (coreError) {
+        const byteLen = (v: string) => utf8Encoder.encode(v).length;
+        const isId = (v: string) => v.length >= 1 && v.length <= 128 && /^[a-zA-Z0-9_-]+$/.test(v);
+        const isStr = (v: unknown, max: number) => typeof v === 'string' && byteLen(v) <= max;
+        const isNum = (v: unknown, min: number, max: number) =>
+          typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max;
+        const failedChecks: string[] = [];
+        if (!isId(docData.id)) failedChecks.push(`id:${docData.id}`);
+        if (!isStr(docData.protocol, 40)) failedChecks.push(`protocol:${byteLen(docData.protocol)}`);
+        if (!isId(docData.userId)) failedChecks.push(`userId:${docData.userId}`);
+        if (!isStr(docData.userEmail, 200)) failedChecks.push(`userEmail:${byteLen(docData.userEmail)}`);
+        if (!isStr(docData.userName, 160)) failedChecks.push(`userName:${byteLen(docData.userName)}`);
+        if (!isStr(docData.userCpf, 14)) failedChecks.push(`userCpf:${byteLen(docData.userCpf)}`);
+        if (!isStr(docData.userMatricula, 40)) failedChecks.push(`userMatricula:${byteLen(docData.userMatricula)}`);
+        if (!isStr(docData.domainUnit, 60)) failedChecks.push(`domainUnit:${byteLen(docData.domainUnit)}`);
+        if (!isStr(docData.invoiceNumber, 40)) failedChecks.push(`invoiceNumber:${byteLen(docData.invoiceNumber)}`);
+        if (!isStr(docData.invoiceAccessKey, 64)) failedChecks.push(`invoiceAccessKey:${byteLen(docData.invoiceAccessKey)}`);
+        if (!isStr(docData.issuerName, 200)) failedChecks.push(`issuerName:${byteLen(docData.issuerName)}`);
+        if (!isStr(docData.issuerCnpj, 24)) failedChecks.push(`issuerCnpj:${byteLen(docData.issuerCnpj)}`);
+        if (!isStr(docData.issueDate, 20)) failedChecks.push(`issueDate:${byteLen(docData.issueDate)}`);
+        if (!isStr(docData.buyerNameOnInvoice, 200)) failedChecks.push(`buyerNameOnInvoice:${byteLen(docData.buyerNameOnInvoice)}`);
+        if (!isStr(docData.buyerCpfOnInvoice, 24)) failedChecks.push(`buyerCpfOnInvoice:${byteLen(docData.buyerCpfOnInvoice)}`);
+        if (!isNum(docData.totalAmount, 0, 500000)) failedChecks.push(`totalAmount:${docData.totalAmount}`);
+        if (!isNum(docData.eligibleAmount, 0, 500000)) failedChecks.push(`eligibleAmount:${docData.eligibleAmount}`);
+        if (!isNum(docData.reimbursementAmount, 0, 5000)) failedChecks.push(`reimbursementAmount:${docData.reimbursementAmount}`);
+        if (!isNum(docData.refundDue, 0, 5000)) failedChecks.push(`refundDue:${docData.refundDue}`);
+        if (!isStr(docData.fileName, 160)) failedChecks.push(`fileName:${byteLen(docData.fileName)}`);
+        if (!isStr(docData.fileHash, 80)) failedChecks.push(`fileHash:${byteLen(docData.fileHash)}`);
+        if (!isStr(docData.monthKey, 10)) failedChecks.push(`monthKey:${byteLen(docData.monthKey)}`);
+        if (!isStr(docData.termAcceptedAt, 40)) failedChecks.push(`termAcceptedAt:${byteLen(docData.termAcceptedAt)}`);
+        if (!Array.isArray(docData.items) || docData.items.length > 10) failedChecks.push(`itemsLen:${docData.items?.length}`);
+        if (typeof docData.aiAnalysis !== 'object' || docData.aiAnalysis === null) failedChecks.push('aiAnalysisNotMap');
+        console.error('Submission payload diagnostics (core-38 also failed):', {
+          subId,
+          status,
+          keyId,
+          fullKeyCount: Object.keys(docData).length,
+          coreKeyCount: Object.keys(coreDocData).length,
+          failedChecks,
+          userId: user.uid,
+          userEmail: user.email,
+          userCpf: docData.userCpf,
+          protocol: docData.protocol,
+          itemsCount: safeItems.length,
+          driveFilesCount: docData.driveFiles.length,
+          thumbLen: byteLen(docData.previewThumbnail),
+          rawError: rawMsg,
+          coreError: coreError instanceof Error ? coreError.message : String(coreError),
+        });
+        handleFirestoreError(coreError, OperationType.CREATE, `submissions/${subId}`);
+      }
+    } else {
+      handleFirestoreError(error, OperationType.CREATE, `submissions/${subId}`);
+    }
+  }
+  void savedWithoutOptionalDriveFields;
+
+  // Step 2: Register anti-duplicity invoice key (rollback submission on failure)
+  if (keyId) {
+    try {
+      await setDoc(doc(db, 'invoice_registry', keyId), {
         keyId,
         submissionId: subId,
         ownerId: user.uid,
         invoiceNumber: clamp(analysis.invoiceNumber || 'S/N', 40),
         createdAt: serverTimestamp(),
       });
+    } catch (error) {
+      await deleteDoc(doc(db, 'submissions', subId)).catch(() => undefined);
+      handleFirestoreError(error, OperationType.WRITE, `invoice_registry/${keyId}`);
     }
+  }
 
-    batch.update(doc(db, 'users', user.uid), {
+  // Step 3: Sync user profile CPF/matrícula/status
+  try {
+    await updateDoc(doc(db, 'users', user.uid), {
       cpf: clamp(cpf, 14),
       matricula: clamp(matricula, 40),
       submissionStatus: status,
       updatedAt: serverTimestamp(),
     });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${user.uid}`);
+  }
 
-    const auditId = makeSafeId('aud');
-    batch.set(doc(db, 'audit_logs', auditId), {
+  // Step 4: Append immutable audit log
+  const auditId = makeSafeId('aud');
+  try {
+    await setDoc(doc(db, 'audit_logs', auditId), {
       id: auditId,
       actorId: user.uid,
       actorEmail: clamp(user.email, 200),
@@ -465,7 +664,7 @@ export async function createSubmission(payload: CreateSubmissionPayload): Promis
       actionType: 'SUBMISSION_CREATED',
       targetType: 'submission',
       targetId: subId,
-      targetLabel: `${protocol} · ${user.displayName}`,
+      targetLabel: clamp(`${protocol} · ${user.displayName}`, 200),
       previousState: user.submissionStatus,
       newState: status,
       justification:
@@ -474,11 +673,15 @@ export async function createSubmission(payload: CreateSubmissionPayload): Promis
           : clamp(`Envio registrado com análise automática (${analysis.confidence}% legibilidade).`, 1000),
       createdAt: serverTimestamp(),
     });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `audit_logs/${auditId}`);
+  }
 
-    // Automatic in-app notification when new irregularity/pending item is flagged
-    if (status === 'irregular' || status === 'em_analise') {
-      const notifId = makeSafeId('ntf');
-      batch.set(doc(db, 'notifications', notifId), {
+  // Step 5: Automatic in-app notification when new irregularity/pending item is flagged
+  if (status === 'irregular' || status === 'em_analise') {
+    const notifId = makeSafeId('ntf');
+    try {
+      await setDoc(doc(db, 'notifications', notifId), {
         id: notifId,
         recipientId: user.uid,
         recipientEmail: clamp(user.email, 200),
@@ -504,11 +707,9 @@ export async function createSubmission(payload: CreateSubmissionPayload): Promis
         readByUser: false,
         createdAt: serverTimestamp(),
       });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, `notifications/${notifId}`);
     }
-
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `submissions/${subId}`);
   }
 
   return {
@@ -527,22 +728,60 @@ export async function submitAppeal(
   quotaAmount = 5000,
   previewThumbnail?: string,
   fileName?: string,
-  fileHash?: string
+  fileHash?: string,
+  extras?: {
+    manufacturerInfo?: string;
+    manufacturerDatasheetUrl?: string;
+    driveFolderId?: string;
+    driveFolderUrl?: string;
+    driveFileId?: string;
+    driveFileUrl?: string;
+    driveFileMimeType?: string;
+    driveFiles?: DriveFileEntry[];
+  }
 ): Promise<void> {
   const path = `submissions/${submission.id}`;
   try {
     const batch = writeBatch(db);
+    const nextResubCount = Math.min(100, (submission.resubmissionCount || 0) + 1);
     const updatePayload: Record<string, unknown> = {
       status: 'recurso',
       appealNotes: clamp(appealNotes, 1500),
+      resubmissionCount: nextResubCount,
       updatedAt: serverTimestamp(),
     };
 
+    if (extras?.manufacturerInfo !== undefined) {
+      updatePayload.manufacturerInfo = clamp(extras.manufacturerInfo, 1500);
+    }
+    if (extras?.manufacturerDatasheetUrl !== undefined) {
+      updatePayload.manufacturerDatasheetUrl = clamp(extras.manufacturerDatasheetUrl, 500);
+    }
+    if (extras?.driveFolderId) {
+      updatePayload.driveFolderId = clamp(extras.driveFolderId, 128);
+    }
+    if (extras?.driveFolderUrl) {
+      updatePayload.driveFolderUrl = clamp(extras.driveFolderUrl, 500);
+    }
+    if (extras?.driveFileId) {
+      updatePayload.driveFileId = clamp(extras.driveFileId, 128);
+    }
+    if (extras?.driveFileUrl) {
+      updatePayload.driveFileUrl = clamp(extras.driveFileUrl, 500);
+    }
+    if (extras?.driveFileMimeType) {
+      updatePayload.driveFileMimeType = clamp(extras.driveFileMimeType, 80);
+    }
+    if (extras?.driveFiles) {
+      updatePayload.driveFiles = sanitizeDriveFiles(extras.driveFiles);
+    }
+
     if (newAnalysis && newItems) {
-      const eligibleAmount = newItems
-        .filter((i) => i.eligible && i.category !== 'nao_permitido')
-        .reduce((sum, i) => sum + (Number(i.totalPrice) || 0), 0);
-      const totalAmount = Number(newAnalysis.totalAmount) || eligibleAmount;
+      const eligibleAmount = computeEligibleAmountWithTaxes(
+        newItems,
+        Number(newAnalysis.totalAmount) || 0
+      );
+      const totalAmount = Math.max(Number(newAnalysis.totalAmount) || 0, eligibleAmount);
       const reimbursementAmount = Math.min(Math.max(0, eligibleAmount), quotaAmount);
       const refundDue = Math.max(0, quotaAmount - reimbursementAmount);
       updatePayload.invoiceNumber = clamp(newAnalysis.invoiceNumber || submission.invoiceNumber, 40);
@@ -559,7 +798,7 @@ export async function submitAppeal(
       updatePayload.eligibleAmount = Math.min(500000, Math.max(0, eligibleAmount));
       updatePayload.reimbursementAmount = Math.min(5000, Math.max(0, reimbursementAmount));
       updatePayload.refundDue = Math.min(5000, Math.max(0, refundDue));
-      updatePayload.items = newItems.slice(0, 10);
+      updatePayload.items = newItems.slice(0, 10).map(sanitizeSubmissionItem);
       updatePayload.aiAnalysis = {
         compliant: Boolean(newAnalysis.compliant && newAnalysis.issues.length === 0),
         recommendedStatus: newAnalysis.recommendedStatus,
@@ -596,13 +835,252 @@ export async function submitAppeal(
       targetLabel: `${submission.protocol} · ${user.displayName}`,
       previousState: submission.status,
       newState: 'recurso',
-      justification: clamp(appealNotes || 'Documento complementar / recurso enviado (Art. 7º § 1º).', 1000),
+      justification: clamp(
+        appealNotes ||
+          extras?.manufacturerInfo ||
+          'Reenvio de Nota Fiscal / complementação de informações do fabricante.',
+        1000
+      ),
       createdAt: serverTimestamp(),
     });
 
     await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function attachDriveFilesToSubmission(
+  user: UserProfile,
+  submission: Submission,
+  payload: {
+    driveFolderId: string;
+    driveFolderUrl: string;
+    driveFileId?: string;
+    driveFileUrl?: string;
+    driveFileMimeType?: string;
+    newFiles: DriveFileEntry[];
+  }
+): Promise<void> {
+  const path = `submissions/${submission.id}`;
+  try {
+    const merged = sanitizeDriveFiles([...(submission.driveFiles || []), ...payload.newFiles]);
+    const updatePayload: Record<string, unknown> = {
+      driveFolderId: clamp(payload.driveFolderId, 128),
+      driveFolderUrl: clamp(payload.driveFolderUrl, 500),
+      driveFiles: merged,
+      updatedAt: serverTimestamp(),
+    };
+    if (payload.driveFileId) updatePayload.driveFileId = clamp(payload.driveFileId, 128);
+    if (payload.driveFileUrl) updatePayload.driveFileUrl = clamp(payload.driveFileUrl, 500);
+    if (payload.driveFileMimeType) {
+      updatePayload.driveFileMimeType = clamp(payload.driveFileMimeType, 80);
+    }
+
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'submissions', submission.id), updatePayload);
+
+    const auditId = makeSafeId('aud');
+    batch.set(doc(db, 'audit_logs', auditId), {
+      id: auditId,
+      actorId: user.uid,
+      actorEmail: clamp(user.email, 200),
+      actorRole: user.role,
+      actionType: 'DRIVE_FILES_ATTACHED',
+      targetType: 'submission',
+      targetId: submission.id,
+      targetLabel: `${submission.protocol} · ${user.displayName}`,
+      previousState: submission.status,
+      newState: submission.status,
+      justification: clamp(
+        `Arquivos salvos na pasta Google Drive (${payload.newFiles.map((f) => f.name).join(', ')}).`,
+        1000
+      ),
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export interface DeleteSubmissionPermission {
+  allowed: boolean;
+  isAdmin: boolean;
+  isWithin48h: boolean;
+  isWithinDeadline: boolean;
+  remainingHours: number;
+  submissionEndDate: string;
+  reason?: string;
+}
+
+export function canUserDeleteSubmission(
+  user: UserProfile,
+  submission: Submission,
+  settings: DecreeSettings
+): DeleteSubmissionPermission {
+  const submissionEndDate = computeSubmissionEndDate(
+    settings.submissionStartDate,
+    settings.submissionDeadlineDays
+  );
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const isWithinDeadline = todayIso <= submissionEndDate;
+  const isAdmin = user.role === 'admin_master';
+  const isOwner = user.uid === submission.userId;
+
+  let createdMs = 0;
+  const rawCreated = submission.createdAt;
+  if (rawCreated) {
+    if (typeof rawCreated === 'string') {
+      const parsed = new Date(rawCreated).getTime();
+      if (!Number.isNaN(parsed)) createdMs = parsed;
+    } else if (typeof rawCreated === 'object' && 'toMillis' in rawCreated && typeof rawCreated.toMillis === 'function') {
+      createdMs = rawCreated.toMillis();
+    } else if (typeof rawCreated === 'object' && 'toDate' in rawCreated && typeof rawCreated.toDate === 'function') {
+      createdMs = rawCreated.toDate().getTime();
+    }
+  } else if (isOwner) {
+    createdMs = Date.now();
+  }
+
+  const maxMs = 48 * 3600 * 1000;
+  const elapsedMs = createdMs > 0 ? Math.max(0, Date.now() - createdMs) : maxMs + 1;
+  const isWithin48h = createdMs > 0 && elapsedMs <= maxMs;
+  const remainingHours = isWithin48h
+    ? Math.max(0, Math.ceil((maxMs - elapsedMs) / 3600000))
+    : 0;
+
+  if (isAdmin) {
+    return {
+      allowed: true,
+      isAdmin: true,
+      isWithin48h,
+      isWithinDeadline,
+      remainingHours,
+      submissionEndDate,
+    };
+  }
+
+  if (!isOwner) {
+    return {
+      allowed: false,
+      isAdmin: false,
+      isWithin48h,
+      isWithinDeadline,
+      remainingHours,
+      submissionEndDate,
+      reason: 'Apenas o próprio servidor ou um administrador pode excluir esta prestação.',
+    };
+  }
+
+  if (!isWithinDeadline) {
+    return {
+      allowed: false,
+      isAdmin: false,
+      isWithin48h,
+      isWithinDeadline,
+      remainingHours,
+      submissionEndDate,
+      reason: 'O prazo estabelecido pelo Decreto para novas prestações já foi encerrado.',
+    };
+  }
+
+  if (!isWithin48h) {
+    return {
+      allowed: false,
+      isAdmin: false,
+      isWithin48h,
+      isWithinDeadline,
+      remainingHours,
+      submissionEndDate,
+      reason: 'O prazo de 48 horas para exclusão pelo próprio servidor expirou.',
+    };
+  }
+
+  return {
+    allowed: true,
+    isAdmin: false,
+    isWithin48h,
+    isWithinDeadline,
+    remainingHours,
+    submissionEndDate,
+  };
+}
+
+export async function deleteSubmissionAndReset(
+  actor: UserProfile,
+  submission: Submission,
+  settings: DecreeSettings,
+  reason = ''
+): Promise<void> {
+  const perm = canUserDeleteSubmission(actor, submission, settings);
+  if (!perm.allowed) {
+    throw new Error(perm.reason || 'Não é permitido excluir esta prestação neste momento.');
+  }
+
+  const keyId = normalizeInvoiceKey(
+    submission.invoiceAccessKey,
+    submission.issuerCnpj,
+    submission.invoiceNumber
+  );
+
+  let shouldDeleteRegistry = false;
+  if (keyId) {
+    try {
+      const regSnap = await getDoc(doc(db, 'invoice_registry', keyId));
+      if (regSnap.exists()) {
+        const regData = regSnap.data() as { submissionId?: string; ownerId?: string };
+        if (
+          regData.submissionId === submission.id ||
+          regData.ownerId === submission.userId ||
+          actor.role === 'admin_master'
+        ) {
+          shouldDeleteRegistry = true;
+        }
+      }
+    } catch {
+      // Non-blocking: proceed with submission deletion
+    }
+  }
+
+  const path = `submissions/${submission.id}`;
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'submissions', submission.id));
+
+    if (shouldDeleteRegistry && keyId) {
+      batch.delete(doc(db, 'invoice_registry', keyId));
+    }
+
+    batch.update(doc(db, 'users', submission.userId), {
+      submissionStatus: 'nao_enviado',
+      updatedAt: serverTimestamp(),
+    });
+
+    const auditId = makeSafeId('aud');
+    const defaultReason =
+      actor.role === 'admin_master' && actor.uid !== submission.userId
+        ? `Exclusão administrativa realizada por ${actor.email} para permitir novo envio.`
+        : 'Exclusão realizada pelo próprio servidor dentro do prazo de 48 horas para enviar nova prestação.';
+    batch.set(doc(db, 'audit_logs', auditId), {
+      id: auditId,
+      actorId: actor.uid,
+      actorEmail: clamp(actor.email, 200),
+      actorRole: actor.role,
+      actionType: 'SUBMISSION_DELETED',
+      targetType: 'submission',
+      targetId: submission.id,
+      targetLabel: clamp(`${submission.protocol} · ${submission.userName}`, 200),
+      previousState: submission.status,
+      newState: 'excluído (novo envio liberado)',
+      justification: clamp(reason.trim() || defaultReason, 1000),
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 
@@ -918,3 +1396,269 @@ export async function fetchAllNotifications(max = 200): Promise<NotificationReco
     handleFirestoreError(error, OperationType.LIST, path);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Authorized Manufacturers & Models Catalog
+// ---------------------------------------------------------------------------
+export function subscribeAuthorizedModels(
+  onData: (rows: AuthorizedModel[]) => void
+): Unsubscribe {
+  const path = 'authorized_models';
+  const q = query(collection(db, path), orderBy('updatedAt', 'desc'), limit(300));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(snap.docs.map((d) => d.data() as AuthorizedModel));
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, path)
+  );
+}
+
+export async function upsertAuthorizedModel(
+  actor: UserProfile,
+  input: {
+    id?: string;
+    manufacturer: string;
+    model: string;
+    category: 'notebook' | 'desktop' | 'tablet';
+    specsSummary: string;
+    datasheetUrl: string;
+    sourceType?: AuthorizedModelSource;
+    active?: boolean;
+  }
+): Promise<AuthorizedModel> {
+  const manufacturer = clamp(input.manufacturer.trim(), 100);
+  const model = clamp(input.model.trim(), 160);
+  if (!manufacturer || !model) {
+    throw new Error('Fabricante e modelo são obrigatórios.');
+  }
+  const normalizedKey = normalizeModelKey(manufacturer, model);
+  const docId = input.id && input.id.trim() ? input.id.trim() : makeModelDocId(manufacturer, model);
+  const ref = doc(db, 'authorized_models', docId);
+  const nowIso = new Date().toISOString();
+
+  try {
+    const snap = await getDoc(ref);
+    const batch = writeBatch(db);
+    const active = input.active !== undefined ? Boolean(input.active) : true;
+    const sourceType: AuthorizedModelSource = input.sourceType || 'admin_manual';
+
+    if (snap.exists()) {
+      const existing = snap.data() as AuthorizedModel;
+      batch.update(ref, {
+        id: existing.id,
+        manufacturer,
+        model,
+        normalizedKey,
+        category: input.category,
+        specsSummary: clamp(input.specsSummary.trim(), 1000),
+        datasheetUrl: clamp(input.datasheetUrl.trim(), 500),
+        sourceType: existing.sourceType === 'admin_manual' ? 'admin_manual' : sourceType,
+        addedByUid: existing.addedByUid,
+        addedByEmail: existing.addedByEmail,
+        active,
+        createdAt: existing.createdAt,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(ref, {
+        id: docId,
+        manufacturer,
+        model,
+        normalizedKey,
+        category: input.category,
+        specsSummary: clamp(input.specsSummary.trim(), 1000),
+        datasheetUrl: clamp(input.datasheetUrl.trim(), 500),
+        sourceType,
+        addedByUid: actor.uid,
+        addedByEmail: clamp(actor.email, 200),
+        active,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const auditId = makeSafeId('aud');
+    batch.set(doc(db, 'audit_logs', auditId), {
+      id: auditId,
+      actorId: actor.uid,
+      actorEmail: clamp(actor.email, 200),
+      actorRole: actor.role,
+      actionType: snap.exists() ? 'AUTHORIZED_MODEL_UPDATED' : 'AUTHORIZED_MODEL_CREATED',
+      targetType: 'authorized_model',
+      targetId: docId,
+      targetLabel: clamp(`${manufacturer} ${model}`, 200),
+      previousState: snap.exists() ? 'Modelo existente' : 'Não cadastrado',
+      newState: active ? `${input.category} · ativo (${sourceType})` : `${input.category} · inativo`,
+      justification: clamp(input.specsSummary.trim() || 'Cadastro na lista oficial de modelos autorizados.', 1000),
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+
+    return {
+      id: docId,
+      manufacturer,
+      model,
+      normalizedKey,
+      category: input.category,
+      specsSummary: clamp(input.specsSummary.trim(), 1000),
+      datasheetUrl: clamp(input.datasheetUrl.trim(), 500),
+      sourceType,
+      addedByUid: actor.uid,
+      addedByEmail: actor.email,
+      active,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `authorized_models/${docId}`);
+  }
+}
+
+export async function toggleAuthorizedModelActive(
+  actor: UserProfile,
+  entry: AuthorizedModel,
+  active: boolean
+): Promise<void> {
+  const ref = doc(db, 'authorized_models', entry.id);
+  try {
+    const batch = writeBatch(db);
+    batch.update(ref, {
+      id: entry.id,
+      manufacturer: clamp(entry.manufacturer, 100),
+      model: clamp(entry.model, 160),
+      normalizedKey: clamp(entry.normalizedKey, 180),
+      category: entry.category,
+      specsSummary: clamp(entry.specsSummary, 1000),
+      datasheetUrl: clamp(entry.datasheetUrl, 500),
+      sourceType: entry.sourceType,
+      addedByUid: entry.addedByUid,
+      addedByEmail: clamp(entry.addedByEmail, 200),
+      active,
+      createdAt: entry.createdAt,
+      updatedAt: serverTimestamp(),
+    });
+
+    const auditId = makeSafeId('aud');
+    batch.set(doc(db, 'audit_logs', auditId), {
+      id: auditId,
+      actorId: actor.uid,
+      actorEmail: clamp(actor.email, 200),
+      actorRole: actor.role,
+      actionType: 'AUTHORIZED_MODEL_TOGGLED',
+      targetType: 'authorized_model',
+      targetId: entry.id,
+      targetLabel: clamp(`${entry.manufacturer} ${entry.model}`, 200),
+      previousState: entry.active ? 'ativo' : 'inativo',
+      newState: active ? 'ativo' : 'inativo',
+      justification: active
+        ? 'Reativação do modelo para aprovação automática.'
+        : 'Desativação administrativa do modelo na lista autorizada.',
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `authorized_models/${entry.id}`);
+  }
+}
+
+export async function deleteAuthorizedModel(
+  actor: UserProfile,
+  entry: AuthorizedModel
+): Promise<void> {
+  const ref = doc(db, 'authorized_models', entry.id);
+  try {
+    await deleteDoc(ref);
+    const auditId = makeSafeId('aud');
+    await setDoc(doc(db, 'audit_logs', auditId), {
+      id: auditId,
+      actorId: actor.uid,
+      actorEmail: clamp(actor.email, 200),
+      actorRole: actor.role,
+      actionType: 'AUTHORIZED_MODEL_DELETED',
+      targetType: 'authorized_model',
+      targetId: entry.id,
+      targetLabel: clamp(`${entry.manufacturer} ${entry.model}`, 200),
+      previousState: `${entry.category} (${entry.sourceType})`,
+      newState: 'removido',
+      justification: 'Remoção administrativa da lista de modelos autorizados.',
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `authorized_models/${entry.id}`);
+  }
+}
+
+export async function autoRegisterDatasheetModels(
+  actor: UserProfile,
+  models: Array<{
+    manufacturer: string;
+    model: string;
+    category: 'notebook' | 'desktop' | 'tablet';
+    specsSummary: string;
+    datasheetUrl: string;
+  }>
+): Promise<number> {
+  if (!models || models.length === 0) return 0;
+  let addedCount = 0;
+
+  for (const m of models.slice(0, 5)) {
+    const manufacturer = clamp(m.manufacturer.trim(), 100);
+    const model = clamp(m.model.trim(), 160);
+    if (!manufacturer || !model) continue;
+
+    const docId = makeModelDocId(manufacturer, model);
+    const ref = doc(db, 'authorized_models', docId);
+    try {
+      const existingSnap = await getDoc(ref);
+      if (existingSnap.exists()) continue;
+
+      const batch = writeBatch(db);
+      batch.set(ref, {
+        id: docId,
+        manufacturer,
+        model,
+        normalizedKey: normalizeModelKey(manufacturer, model),
+        category: m.category,
+        specsSummary: clamp(m.specsSummary || '', 1000),
+        datasheetUrl: clamp(m.datasheetUrl || '', 500),
+        sourceType: 'datasheet_ia',
+        addedByUid: actor.uid,
+        addedByEmail: clamp(actor.email, 200),
+        active: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+
+      const auditId = makeSafeId('aud');
+      batch.set(doc(db, 'audit_logs', auditId), {
+        id: auditId,
+        actorId: actor.uid,
+        actorEmail: clamp(actor.email, 200),
+        actorRole: actor.role,
+        actionType: 'AUTHORIZED_MODEL_AUTO_ADDED',
+        targetType: 'authorized_model',
+        targetId: docId,
+        targetLabel: clamp(`${manufacturer} ${model}`, 200),
+        previousState: 'Não cadastrado',
+        newState: `${m.category} · aprovado via datasheet IA`,
+        justification: clamp(
+          m.specsSummary || 'Inclusão automática após verificação de datasheet conforme Anexo Único.',
+          1000
+        ),
+        createdAt: serverTimestamp(),
+      });
+
+      await batch.commit();
+      addedCount += 1;
+    } catch (err) {
+      // Non-blocking: do not fail user submission if catalog registration races or is rejected
+      console.warn('Could not auto-register datasheet model:', docId, err);
+    }
+  }
+
+  return addedCount;
+}
+

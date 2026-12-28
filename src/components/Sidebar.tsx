@@ -9,11 +9,13 @@ import {
   BookOpen,
   LogOut,
   X,
+  PackageCheck,
 } from 'lucide-react';
 import { ROLE_LABELS, type UserProfile } from '../types';
 
 export type NavTab =
   | 'minha-prestacao'
+  | 'modelos'
   | 'dashboard'
   | 'irregulares'
   | 'processos'
@@ -29,6 +31,7 @@ interface Props {
   onLogout: () => void;
   irregularCount: number;
   unreadNotifCount: number;
+  authorizedModelCount?: number;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -41,6 +44,7 @@ export function Sidebar({
   onLogout,
   irregularCount,
   unreadNotifCount,
+  authorizedModelCount,
   mobileOpen,
   onCloseMobile,
 }: Props) {
@@ -65,6 +69,13 @@ export function Sidebar({
       label: 'Minha Prestação',
       icon: FileUp,
       count: unreadNotifCount > 0 ? unreadNotifCount : undefined,
+      visible: true,
+    },
+    {
+      id: 'modelos',
+      label: 'Modelos Autorizados',
+      icon: PackageCheck,
+      count: authorizedModelCount && authorizedModelCount > 0 ? authorizedModelCount : undefined,
       visible: true,
     },
     {
@@ -103,13 +114,16 @@ export function Sidebar({
   const content = (
     <div className="flex flex-col h-full bg-white border-r border-slate-200 w-64 select-none">
       {/* Brand Header */}
-      <div className="h-16 px-5 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
+      <div className="h-16 px-4 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-8 h-8 rounded-md bg-faetec-700 text-white flex items-center justify-center font-display font-bold text-sm shrink-0">
-            F
-          </div>
-          <span className="font-display font-bold text-sm text-slate-900 truncate whitespace-nowrap">
-            Cota FAETEC
+          <img
+            src="/assets/aistudio/Faetec-2021_00088532_0_7cafa2af.jpg"
+            alt="FAETEC"
+            className="w-28 h-8 object-cover object-center mix-blend-multiply shrink-0"
+          />
+          <span className="h-5 w-px bg-slate-200 shrink-0" aria-hidden="true" />
+          <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 leading-tight truncate">
+            Cota Tech
           </span>
         </div>
         <button

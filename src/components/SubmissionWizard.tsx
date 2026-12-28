@@ -12,6 +12,13 @@ import {
   Clock,
   ShieldCheck,
   RefreshCw,
+  ExternalLink,
+  FolderOpen,
+  Download,
+  Printer,
+  Paperclip,
+  Trash2,
+  X,
 } from 'lucide-react';
 import {
   CATEGORY_LABELS,
@@ -22,25 +29,40 @@ import {
   formatDateBR,
   formatDateTimeBR,
   type AiAnalysisResult,
+  type AuthorizedModel,
   type DecreeSettings,
+  type DriveFileEntry,
   type InvoiceItem,
   type NotificationRecord,
   type Submission,
   type UserProfile,
 } from '../types';
 import {
+  attachDriveFilesToSubmission,
+  autoRegisterDatasheetModels,
+  canUserDeleteSubmission,
   checkDuplicateInvoice,
+  computeEligibleAmountWithTaxes,
   computeSha256,
   createSubmission,
   createThumbnailFromImage,
+  deleteSubmissionAndReset,
   fileToBase64,
   markNotificationAsRead,
   submitAppeal,
 } from '../lib/firestoreService';
+import {
+  DRIVE_ROOT_FOLDER_NAME,
+  downloadDriveImageAsDataUrl,
+  sanitizeCpfFolderName,
+  uploadFileToUserDriveFolder,
+} from '../lib/drive';
+import { exportMySubmissionPdf } from '../lib/exportReports';
 
 interface Props {
   user: UserProfile;
   settings: DecreeSettings;
+  authorizedModels: AuthorizedModel[];
   ownSubmissions: Submission[];
   ownNotifications: NotificationRecord[];
   onRefreshUser: () => void;
@@ -57,6 +79,7 @@ const TERM_DECLARATIONS = [
 export function SubmissionWizard({
   user,
   settings,
+  authorizedModels,
   ownSubmissions,
   ownNotifications,
   onRefreshUser,
@@ -80,14 +103,26 @@ export function SubmissionWizard({
   const [previewThumb, setPreviewThumb] = useState('');
   const [fileName, setFileName] = useState('');
   const [fileHash, setFileHash] = useState('');
+  const [pendingInvoiceFile, setPendingInvoiceFile] = useState<File | null>(null);
   const [duplicateWarning, setDuplicateWarning] = useState<string | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
+  const [uploadStatusMsg, setUploadStatusMsg] = useState<string | null>(null);
   const [showAppealForm, setShowAppealForm] = useState(false);
   const [appealNotes, setAppealNotes] = useState('');
+  const [manufacturerInfo, setManufacturerInfo] = useState('');
+  const [manufacturerDatasheetUrl, setManufacturerDatasheetUrl] = useState('');
+  const [supplementFiles, setSupplementFiles] = useState<File[]>([]);
+  const [uploadingExtraDrive, setUploadingExtraDrive] = useState(false);
+  const [exportingPdf, setExportingPdf] = useState(false);
+  const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [deleteReason, setDeleteReason] = useState('');
+  const [deletingSub, setDeletingSub] = useState(false);
   const [dragOver, setDragOver] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const supplementInputRef = useRef<HTMLInputElement>(null);
+  const quickDriveInputRef = useRef<HTMLInputElement>(null);
 
   const allTermAccepted = acceptedChecks.every(Boolean);
   const cpfDigits = cpf.replace(/\D/g, '');
@@ -114,6 +149,19 @@ export function SubmissionWizard({
       ]);
       const hash = await computeSha256(base64);
 
+      const activeCatalogPayload = authorizedModels
+        .filter((m) => m.active)
+        .slice(0, 300)
+        .map((m) => ({
+          id: m.id,
+          manufacturer: m.manufacturer,
+          model: m.model,
+          normalizedKey: m.normalizedKey,
+          category: m.category,
+          specsSummary: m.specsSummary,
+          datasheetUrl: m.datasheetUrl,
+        }));
+
       const response = await fetch('/api/analyze-invoice', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -126,6 +174,7 @@ export function SubmissionWizard({
           submissionEndDate,
           quotaAmount: settings.quotaAmount,
           tabletMinRamGb: settings.tabletMinRamGb,
+          authorizedModels: activeCatalogPayload,
         }),
       });
 
@@ -140,6 +189,7 @@ export function SubmissionWizard({
       setPreviewThumb(thumb);
       setFileName(file.name);
       setFileHash(hash);
+      setPendingInvoiceFile(file);
 
       // Verify duplicate key immediately
       const dup = await checkDuplicateInvoice(
@@ -152,6 +202,22 @@ export function SubmissionWizard({
         setDuplicateWarning(
           'Atenção: esta Nota Fiscal já consta registrada em outra prestação de contas (Art. 6º § 6º). O envio será bloqueado.'
         );
+      }
+
+      // Immediately persist validated datasheet models to Authorized Models catalog
+      // even if the user does not complete the submission.
+      if (ai.newlyAuthorizedModels && ai.newlyAuthorizedModels.length > 0) {
+        try {
+          const added = await autoRegisterDatasheetModels(user, ai.newlyAuthorizedModels);
+          if (added > 0) {
+            onNotifyToast(
+              `${added} modelo(s) validado(s) via datasheet já foi(ram) adicionado(s) à lista de equipamentos autorizados.`,
+              'info'
+            );
+          }
+        } catch {
+          // non-blocking
+        }
       }
 
       if (!showAppealForm) {
@@ -184,6 +250,30 @@ export function SubmissionWizard({
     }
   };
 
+  const isDrivePermissionOrAuthError = (err: unknown): boolean => {
+    if (err && typeof err === 'object' && 'code' in err) {
+      const code = (err as { code?: unknown }).code;
+      if (
+        code === 401 ||
+        code === 403 ||
+        code === 'auth/popup-closed-by-user' ||
+        code === 'auth/popup-blocked' ||
+        code === 'auth/cancelled-popup-request'
+      ) {
+        return true;
+      }
+    }
+    const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+    return (
+      msg.includes('permiss') ||
+      msg.includes('403') ||
+      msg.includes('401') ||
+      msg.includes('unauthorized') ||
+      msg.includes('autorização') ||
+      msg.includes('popup')
+    );
+  };
+
   const handleFinalSubmit = async () => {
     if (!analysis) return;
     if (duplicateWarning) {
@@ -191,7 +281,53 @@ export function SubmissionWizard({
       return;
     }
     setSubmitting(true);
+    setUploadStatusMsg(null);
+    let driveFolderId = '';
+    let driveFolderUrl = '';
+    let driveFileId = '';
+    let driveFileUrl = '';
+    let driveFileMimeType = '';
+    const driveFiles: DriveFileEntry[] = [];
+
+    let driveErrorOccurred = false;
+
     try {
+      if (pendingInvoiceFile) {
+        try {
+          setUploadStatusMsg(
+            `Salvando NF-e no Google Drive (${DRIVE_ROOT_FOLDER_NAME}/${sanitizeCpfFolderName(cpf)})...`
+          );
+          const uploaded = await uploadFileToUserDriveFolder({
+            file: pendingInvoiceFile,
+            cpf,
+            kind: 'nota_fiscal',
+          });
+          driveFolderId = uploaded.folderId;
+          driveFolderUrl = uploaded.folderUrl;
+          driveFileId = uploaded.fileEntry.id;
+          driveFileUrl = uploaded.fileEntry.webViewLink;
+          driveFileMimeType = uploaded.fileEntry.mimeType;
+          driveFiles.push(uploaded.fileEntry);
+        } catch (driveErr) {
+          driveErrorOccurred = true;
+          driveFolderId = '';
+          driveFolderUrl = '';
+          driveFileId = '';
+          driveFileUrl = '';
+          driveFileMimeType = '';
+          const driveMsg = isDrivePermissionOrAuthError(driveErr)
+            ? 'Sem permissão para gravar no Google Drive agora.'
+            : driveErr instanceof Error
+              ? driveErr.message
+              : 'Não foi possível enviar o arquivo ao Google Drive agora.';
+          onNotifyToast(
+            `${driveMsg} A prestação será gravada mesmo assim no sistema.`,
+            'info'
+          );
+        }
+      }
+
+      setUploadStatusMsg('Registrando protocolo no sistema...');
       await createSubmission({
         user,
         cpf,
@@ -202,29 +338,130 @@ export function SubmissionWizard({
         previewThumbnail: previewThumb,
         fileName,
         fileHash,
+        driveFolderId,
+        driveFolderUrl,
+        driveFileId,
+        driveFileUrl,
+        driveFileMimeType,
+        driveFiles,
       });
-      onNotifyToast('Prestação de contas enviada com sucesso!', 'success');
+      onNotifyToast(
+        driveFileId
+          ? 'Prestação enviada e NF-e salva na sua pasta do Google Drive!'
+          : driveErrorOccurred
+            ? 'Prestação gravada no sistema! O arquivo não pôde ser salvo no Google Drive agora e pode ser reenviado depois.'
+            : 'Prestação de contas enviada com sucesso!',
+        'success'
+      );
       onRefreshUser();
       setAnalysis(null);
       setItems([]);
       setPreviewThumb('');
+      setPendingInvoiceFile(null);
       setStep(1);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Não foi possível enviar a prestação.';
       onNotifyToast(msg, 'error');
     } finally {
       setSubmitting(false);
+      setUploadStatusMsg(null);
     }
   };
 
   const handleAppealSubmit = async () => {
     if (!latestSubmission) return;
-    if (appealNotes.trim().length < 10 && !analysis) {
-      onNotifyToast('Descreva sua justificativa/recurso ou anexe nova NF-e.', 'error');
+    const hasText =
+      appealNotes.trim().length >= 5 ||
+      manufacturerInfo.trim().length >= 5 ||
+      manufacturerDatasheetUrl.trim().length >= 8;
+    if (!hasText && !analysis && supplementFiles.length === 0) {
+      onNotifyToast(
+        'Reenvie a NF-e, anexe documentos do fabricante ou descreva as informações complementares.',
+        'error'
+      );
       return;
     }
+
     setSubmitting(true);
+    setUploadStatusMsg(null);
+    const targetCpf = latestSubmission.userCpf || cpf || user.cpf;
+    let driveFolderId = latestSubmission.driveFolderId || '';
+    let driveFolderUrl = latestSubmission.driveFolderUrl || '';
+    let driveFileId = '';
+    let driveFileUrl = '';
+    let driveFileMimeType = '';
+    const mergedDriveFiles: DriveFileEntry[] = [...(latestSubmission.driveFiles || [])];
+    let driveErrorOccurred = false;
+    let drivePermissionFailed = false;
+
     try {
+      if (pendingInvoiceFile) {
+        try {
+          setUploadStatusMsg(
+            `Salvando nova NF-e em ${DRIVE_ROOT_FOLDER_NAME}/${sanitizeCpfFolderName(targetCpf)}...`
+          );
+          const up = await uploadFileToUserDriveFolder({
+            file: pendingInvoiceFile,
+            cpf: targetCpf,
+            kind: 'nota_fiscal',
+            protocol: latestSubmission.protocol,
+          });
+          driveFolderId = up.folderId;
+          driveFolderUrl = up.folderUrl;
+          driveFileId = up.fileEntry.id;
+          driveFileUrl = up.fileEntry.webViewLink;
+          driveFileMimeType = up.fileEntry.mimeType;
+          mergedDriveFiles.push(up.fileEntry);
+        } catch (driveErr) {
+          driveErrorOccurred = true;
+          if (isDrivePermissionOrAuthError(driveErr)) {
+            drivePermissionFailed = true;
+          }
+          onNotifyToast(
+            isDrivePermissionOrAuthError(driveErr)
+              ? 'Sem permissão no Google Drive agora — a atualização será gravada mesmo assim no sistema.'
+              : driveErr instanceof Error
+                ? `${driveErr.message} (a atualização será gravada mesmo assim no sistema).`
+                : 'Falha temporária no envio da NF-e ao Google Drive. A atualização será salva mesmo assim.',
+            'info'
+          );
+        }
+      }
+
+      if (!drivePermissionFailed) {
+        for (const extraFile of supplementFiles.slice(0, 4)) {
+          try {
+            setUploadStatusMsg(`Enviando complemento "${extraFile.name}" ao Google Drive...`);
+            const up = await uploadFileToUserDriveFolder({
+              file: extraFile,
+              cpf: targetCpf,
+              kind: 'complemento_fabricante',
+              protocol: latestSubmission.protocol,
+            });
+            driveFolderId = up.folderId;
+            driveFolderUrl = up.folderUrl;
+            mergedDriveFiles.push(up.fileEntry);
+          } catch (driveErr) {
+            driveErrorOccurred = true;
+            if (isDrivePermissionOrAuthError(driveErr)) {
+              drivePermissionFailed = true;
+              onNotifyToast(
+                'Sem permissão no Google Drive para anexos — a atualização será gravada mesmo assim no sistema.',
+                'info'
+              );
+              break;
+            }
+            onNotifyToast(
+              driveErr instanceof Error
+                ? `Não foi possível enviar "${extraFile.name}" ao Google Drive: ${driveErr.message} (seguindo com a gravação no sistema).`
+                : `Não foi possível enviar "${extraFile.name}" ao Google Drive (seguindo com a gravação no sistema).`,
+              'info'
+            );
+          }
+        }
+      }
+
+      setUploadStatusMsg('Salvando atualização do protocolo...');
       await submitAppeal(
         user,
         latestSubmission,
@@ -234,28 +471,158 @@ export function SubmissionWizard({
         settings.quotaAmount,
         previewThumb || undefined,
         fileName || undefined,
-        fileHash || undefined
+        fileHash || undefined,
+        {
+          manufacturerInfo: manufacturerInfo.trim(),
+          manufacturerDatasheetUrl: manufacturerDatasheetUrl.trim(),
+          driveFolderId: driveFolderId || undefined,
+          driveFolderUrl: driveFolderUrl || undefined,
+          driveFileId: driveFileId || undefined,
+          driveFileUrl: driveFileUrl || undefined,
+          driveFileMimeType: driveFileMimeType || undefined,
+          driveFiles: mergedDriveFiles,
+        }
       );
-      onNotifyToast('Recurso / documentação complementar protocolado!', 'success');
+
+      onNotifyToast(
+        driveErrorOccurred
+          ? 'Atualização gravada no sistema! Os arquivos que falharam no Google Drive podem ser reenviados depois.'
+          : 'NF-e / informações do fabricante registradas com sucesso!',
+        'success'
+      );
       setShowAppealForm(false);
       setAppealNotes('');
+      setManufacturerInfo('');
+      setManufacturerDatasheetUrl('');
+      setSupplementFiles([]);
+      setPendingInvoiceFile(null);
       setAnalysis(null);
       setItems([]);
       onRefreshUser();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Erro ao enviar recurso.';
+      const msg = err instanceof Error ? err.message : 'Erro ao enviar atualização.';
       onNotifyToast(msg, 'error');
     } finally {
       setSubmitting(false);
+      setUploadStatusMsg(null);
     }
   };
 
-  const eligibleSum = items
-    .filter((i) => i.eligible && i.category !== 'nao_permitido')
-    .reduce((acc, i) => acc + (Number(i.totalPrice) || 0), 0);
+  const handleQuickDriveUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !latestSubmission) return;
+    if (file.size > 10 * 1024 * 1024) {
+      onNotifyToast('O arquivo ultrapassa o limite de 10 MB.', 'error');
+      return;
+    }
+    setUploadingExtraDrive(true);
+    try {
+      const targetCpf = latestSubmission.userCpf || cpf || user.cpf;
+      const up = await uploadFileToUserDriveFolder({
+        file,
+        cpf: targetCpf,
+        kind: latestSubmission.driveFileId ? 'complemento_fabricante' : 'nota_fiscal',
+        protocol: latestSubmission.protocol,
+      });
+      await attachDriveFilesToSubmission(user, latestSubmission, {
+        driveFolderId: up.folderId,
+        driveFolderUrl: up.folderUrl,
+        driveFileId: !latestSubmission.driveFileId ? up.fileEntry.id : undefined,
+        driveFileUrl: !latestSubmission.driveFileId ? up.fileEntry.webViewLink : undefined,
+        driveFileMimeType: !latestSubmission.driveFileId ? up.fileEntry.mimeType : undefined,
+        newFiles: [up.fileEntry],
+      });
+      onNotifyToast(
+        `Arquivo salvo em "${DRIVE_ROOT_FOLDER_NAME}/${sanitizeCpfFolderName(targetCpf)}" no Google Drive!`,
+        'success'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Falha ao enviar arquivo ao Google Drive.';
+      onNotifyToast(msg, 'error');
+    } finally {
+      setUploadingExtraDrive(false);
+    }
+  };
+
+  const handleDownloadMyPdf = async () => {
+    if (!latestSubmission) return;
+    setExportingPdf(true);
+    try {
+      let fullImage: string | null = null;
+      if (
+        latestSubmission.driveFileId &&
+        latestSubmission.driveFileMimeType?.startsWith('image/')
+      ) {
+        fullImage = await downloadDriveImageAsDataUrl(
+          latestSubmission.driveFileId,
+          latestSubmission.driveFileMimeType
+        );
+      }
+      exportMySubmissionPdf(
+        latestSubmission,
+        fullImage || latestSubmission.previewThumbnail || undefined
+      );
+      onNotifyToast('PDF gerado com "Minha Prestação" e a Nota Fiscal armazenada!', 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Falha ao gerar PDF.';
+      onNotifyToast(msg, 'error');
+    } finally {
+      setExportingPdf(false);
+    }
+  };
+
+  const deletePermission = latestSubmission
+    ? canUserDeleteSubmission(user, latestSubmission, settings)
+    : null;
+
+  const handleConfirmDeleteSubmission = async () => {
+    if (!latestSubmission) return;
+    setDeletingSub(true);
+    try {
+      await deleteSubmissionAndReset(user, latestSubmission, settings, deleteReason);
+      onNotifyToast(
+        'Prestação excluída com sucesso! Agora você já pode enviar uma nova Nota Fiscal.',
+        'success'
+      );
+      setShowDeleteModal(false);
+      setDeleteReason('');
+      setShowAppealForm(false);
+      setAnalysis(null);
+      setItems([]);
+      setPreviewThumb('');
+      setPendingInvoiceFile(null);
+      setStep(1);
+      onRefreshUser();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Não foi possível excluir a prestação.';
+      onNotifyToast(msg, 'error');
+    } finally {
+      setDeletingSub(false);
+    }
+  };
+
+  const eligibleSum = computeEligibleAmountWithTaxes(items, Number(analysis?.totalAmount) || 0);
   const reimbursedPreview = Math.min(eligibleSum, settings.quotaAmount);
   const refundPreview = Math.max(0, settings.quotaAmount - reimbursedPreview);
   const excessPreview = Math.max(0, eligibleSum - settings.quotaAmount);
+  const effectivePreviewStatus: 'regular' | 'em_analise' | 'irregular' = (() => {
+    if (!analysis) return 'em_analise';
+    const hasEligible = items.some((i) => i.eligible && i.category !== 'nao_permitido');
+    const hasDisqualified = items.some((i) => i.category !== 'nao_permitido' && !i.eligible);
+    const hasRuleFailure = (analysis.checkedRules || []).some((r) => r.status === 'falha');
+    if (
+      analysis.issues.length === 0 &&
+      hasEligible &&
+      !hasDisqualified &&
+      !hasRuleFailure &&
+      (analysis.recommendedStatus === 'regular' ||
+        (eligibleSum > settings.quotaAmount && analysis.recommendedStatus !== 'irregular'))
+    ) {
+      return 'regular';
+    }
+    return analysis.recommendedStatus === 'em_analise' ? 'em_analise' : 'irregular';
+  })();
 
   const statusTone = (status: Submission['status']) => {
     switch (status) {
@@ -276,7 +643,7 @@ export function SubmissionWizard({
     <div className="space-y-8 max-w-5xl">
       {/* Unread In-App Notifications */}
       {unreadNotifs.length > 0 && (
-        <section className="bg-white border border-amber-200 rounded-xl overflow-hidden">
+        <section className="no-print bg-white border border-amber-200 rounded-xl overflow-hidden">
           <div className="px-5 py-3.5 bg-amber-50 border-b border-amber-200 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-amber-900 font-semibold text-sm">
               <Bell className="w-4 h-4 shrink-0 text-amber-600" />
@@ -312,7 +679,30 @@ export function SubmissionWizard({
       {/* Existing Submission Summary View */}
       {latestSubmission && !showAppealForm ? (
         <div className="space-y-6">
-          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <section className="bg-white border border-slate-200 rounded-xl overflow-hidden print-card">
+            {/* Print-only Official Header */}
+            <div className="hidden print:flex print:items-center print:gap-4 px-6 py-4 bg-faetec-700 text-white border-b border-faetec-800">
+              <div className="bg-white rounded-lg px-2.5 py-1.5 shrink-0">
+                <img
+                  src="/assets/aistudio/Faetec-2021_00088532_0_7cafa2af.jpg"
+                  alt="FAETEC"
+                  className="w-28 h-8 object-cover object-center"
+                />
+              </div>
+              <div>
+                <p className="text-xs uppercase tracking-wider opacity-90">
+                  Governo do Estado do Rio de Janeiro · FAETEC
+                </p>
+                <h1 className="text-lg font-bold mt-0.5">
+                  MINHA PRESTAÇÃO DE CONTAS — COTA TECNOLÓGICA
+                </h1>
+                <p className="text-xs opacity-90 mt-0.5">
+                  Decreto Estadual nº 50.585/2026 · Servidor: {latestSubmission.userName} · CPF:{' '}
+                  {latestSubmission.userCpf || '—'} · Unidade: {latestSubmission.domainUnit}
+                </p>
+              </div>
+            </div>
+
             <div className="px-6 py-5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
               <div>
                 <p className="text-xs text-slate-500">
@@ -326,23 +716,82 @@ export function SubmissionWizard({
                 </h2>
               </div>
 
-              {(latestSubmission.status === 'irregular' ||
-                latestSubmission.status === 'recurso' ||
-                latestSubmission.status === 'pendente') && (
+              <div className="no-print flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={exportingPdf}
+                  onClick={() => void handleDownloadMyPdf()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-slate-300 bg-white text-slate-700 text-xs font-semibold rounded-lg hover:bg-slate-50 cursor-pointer whitespace-nowrap disabled:opacity-50"
+                >
+                  {exportingPdf ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Download className="w-4 h-4 text-faetec-700" />
+                  )}
+                  <span>Baixar PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-slate-300 bg-white text-slate-700 text-xs font-semibold rounded-lg hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                >
+                  <Printer className="w-4 h-4 text-slate-600" />
+                  <span>Imprimir</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => {
                     setShowAppealForm(true);
                     setAnalysis(null);
                     setAnalyzeError(null);
+                    setPendingInvoiceFile(null);
+                    setManufacturerInfo(latestSubmission.manufacturerInfo || '');
+                    setManufacturerDatasheetUrl(latestSubmission.manufacturerDatasheetUrl || '');
+                    setAppealNotes('');
+                    setSupplementFiles([]);
                   }}
-                  className="inline-flex items-center gap-2 px-4 py-2.5 bg-faetec-700 text-white text-sm font-semibold rounded-lg hover:bg-faetec-800 cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center gap-2 px-4 py-2 bg-faetec-700 text-white text-xs font-semibold rounded-lg hover:bg-faetec-800 cursor-pointer whitespace-nowrap"
                 >
                   <RefreshCw className="w-4 h-4" />
-                  <span>Enviar recurso / nova NF-e</span>
+                  <span>Reenviar NF-e / Complementar fabricante</span>
                 </button>
-              )}
+                {deletePermission?.allowed && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeleteReason('');
+                      setShowDeleteModal(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-red-200 bg-white text-red-700 text-xs font-semibold rounded-lg hover:bg-red-50 cursor-pointer whitespace-nowrap"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    <span>Excluir e enviar nova</span>
+                  </button>
+                )}
+              </div>
             </div>
+
+            {/* 48h Deletion Window Info */}
+            {deletePermission && (
+              <div className="no-print px-6 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center gap-2 text-xs text-slate-600">
+                <Clock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                {deletePermission.allowed ? (
+                  <span>
+                    {deletePermission.isAdmin
+                      ? `Como Administrador Master, você pode excluir esta prestação a qualquer momento para liberar novo envio${
+                          deletePermission.isWithinDeadline
+                            ? ` (prazo do Decreto: ${formatDateBR(deletePermission.submissionEndDate)}).`
+                            : ` (atenção: prazo do Decreto encerrado em ${formatDateBR(deletePermission.submissionEndDate)}).`
+                        }`
+                      : `Você pode excluir esta prestação e enviar uma nova em até ${deletePermission.remainingHours}h (prazo de 48h após o envio, respeitando o prazo do Decreto até ${formatDateBR(deletePermission.submissionEndDate)}).`}
+                  </span>
+                ) : (
+                  <span>
+                    {deletePermission.reason} Para ajustes adicionais, utilize &ldquo;Reenviar NF-e / Complementar fabricante&rdquo; ou acione a administração.
+                  </span>
+                )}
+              </div>
+            )}
 
             {/* Appeal Deadline Notice */}
             {latestSubmission.status === 'irregular' && latestSubmission.appealDeadline && (
@@ -445,14 +894,45 @@ export function SubmissionWizard({
                     <tbody className="divide-y divide-slate-100">
                       {latestSubmission.items.map((it, i) => (
                         <tr key={i} className="hover:bg-slate-50/60">
-                          <td className="px-4 py-3 font-medium text-slate-900">
-                            {it.brandModel || it.description}
+                          <td className="px-4 py-3 text-slate-900">
+                            <p className="font-medium">
+                              {it.manufacturer && it.model
+                                ? `${it.manufacturer} ${it.model}`
+                                : it.brandModel || it.description}
+                            </p>
+                            {it.approvedByCatalog && (
+                              <span className="block text-[11px] font-medium text-faetec-700 mt-0.5">
+                                Aprovado pela lista oficial
+                              </span>
+                            )}
+                            {!it.approvedByCatalog && it.datasheetChecked && (
+                              <span
+                                className={`block text-[11px] font-medium mt-0.5 ${
+                                  it.datasheetCompliant ? 'text-green-700' : 'text-amber-700'
+                                }`}
+                              >
+                                {it.datasheetCompliant
+                                  ? 'Datasheet oficial conforme'
+                                  : 'Datasheet sem confirmação integral'}
+                              </span>
+                            )}
                           </td>
                           <td className="px-4 py-3 text-slate-600">
                             {CATEGORY_LABELS[it.category]}
                           </td>
                           <td className="px-4 py-3 text-xs text-slate-600 max-w-xs">
-                            {it.detectedSpecs || '—'}
+                            <p>{it.datasheetSpecs || it.detectedSpecs || '—'}</p>
+                            {it.datasheetUrl && (
+                              <a
+                                href={it.datasheetUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-medium mt-1"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                <span>Datasheet</span>
+                              </a>
+                            )}
                           </td>
                           <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-900 whitespace-nowrap">
                             {formatBRL(it.totalPrice)}
@@ -475,14 +955,164 @@ export function SubmissionWizard({
                 </div>
               </div>
 
-              {latestSubmission.previewThumbnail && (
-                <div>
-                  <h3 className="text-sm font-bold text-slate-900 mb-2">Prévia do comprovante anexado</h3>
+              {/* Manufacturer Supplemental Info */}
+              {(latestSubmission.manufacturerInfo || latestSubmission.manufacturerDatasheetUrl) && (
+                <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 space-y-1.5 text-xs">
+                  <h3 className="font-bold text-slate-900">Informações complementares do fabricante</h3>
+                  {latestSubmission.manufacturerInfo && (
+                    <p className="text-slate-700 whitespace-pre-line leading-relaxed">
+                      {latestSubmission.manufacturerInfo}
+                    </p>
+                  )}
+                  {latestSubmission.manufacturerDatasheetUrl && (
+                    <a
+                      href={latestSubmission.manufacturerDatasheetUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-medium"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Abrir datasheet / página oficial do fabricante</span>
+                    </a>
+                  )}
+                </div>
+              )}
+
+              {/* Google Drive Folder & Stored Files */}
+              <div className="p-4 rounded-lg bg-faetec-50/60 border border-faetec-700/20 space-y-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-faetec-900 font-semibold">
+                    <FolderOpen className="w-4 h-4 text-faetec-700 shrink-0" />
+                    <span>
+                      Google Drive · {DRIVE_ROOT_FOLDER_NAME}/{sanitizeCpfFolderName(latestSubmission.userCpf || cpf)}
+                    </span>
+                  </div>
+                  <div className="no-print flex flex-wrap items-center gap-2">
+                    <input
+                      ref={quickDriveInputRef}
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp,application/pdf"
+                      onChange={(e) => void handleQuickDriveUpload(e)}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={uploadingExtraDrive}
+                      onClick={() => quickDriveInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-faetec-700/30 bg-white text-faetec-700 font-semibold hover:bg-faetec-50 cursor-pointer disabled:opacity-50"
+                    >
+                      {uploadingExtraDrive ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Paperclip className="w-3.5 h-3.5" />
+                      )}
+                      <span>Salvar arquivo no Drive</span>
+                    </button>
+                    {latestSubmission.driveFolderUrl && (
+                      <a
+                        href={latestSubmission.driveFolderUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-semibold"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Abrir pasta</span>
+                      </a>
+                    )}
+                  </div>
+                </div>
+
+                {latestSubmission.driveFiles && latestSubmission.driveFiles.length > 0 ? (
+                  <ul className="divide-y divide-faetec-700/10 bg-white border border-faetec-700/15 rounded-lg overflow-hidden">
+                    {latestSubmission.driveFiles.map((f) => (
+                      <li key={f.id} className="px-3.5 py-2 flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="font-medium text-slate-900 truncate">{f.name}</p>
+                          <p className="text-[11px] text-slate-500">
+                            {f.kind === 'nota_fiscal' ? 'Nota Fiscal' : 'Complemento do fabricante'} ·{' '}
+                            {formatDateTimeBR(f.uploadedAt)}
+                          </p>
+                        </div>
+                        <a
+                          href={f.webViewLink}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-semibold shrink-0"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Abrir</span>
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="text-slate-600">
+                    Nenhum arquivo enviado ao Google Drive ainda para este protocolo. Use &ldquo;Salvar arquivo no Drive&rdquo; ou reenvie a NF-e para arquivar na pasta do seu CPF.
+                  </p>
+                )}
+              </div>
+            </div>
+          </section>
+
+          {/* Dedicated Stored Invoice Section (also prints as Page 2) */}
+          <section className="print-page-break bg-white border border-slate-200 rounded-xl overflow-hidden print-card">
+            <div className="px-6 py-4 bg-slate-50 print:bg-faetec-700 print:text-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold">
+                  Nota Fiscal Armazenada — {latestSubmission.protocol}
+                </h3>
+                <p className="text-xs text-slate-500 print:text-white/90 mt-0.5">
+                  Arquivo: {latestSubmission.fileName || 'nota-fiscal'} · Pasta: {DRIVE_ROOT_FOLDER_NAME}/{sanitizeCpfFolderName(latestSubmission.userCpf || cpf)}
+                </p>
+              </div>
+              {latestSubmission.driveFileUrl && (
+                <a
+                  href={latestSubmission.driveFileUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="no-print inline-flex items-center gap-1 text-xs font-semibold text-faetec-700 hover:underline"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Abrir NF-e no Google Drive</span>
+                </a>
+              )}
+            </div>
+
+            <div className="p-6">
+              {latestSubmission.previewThumbnail ? (
+                <div className="flex flex-col items-center gap-3">
                   <img
                     src={latestSubmission.previewThumbnail}
-                    alt="Nota fiscal enviada"
-                    className="max-h-72 rounded-lg border border-slate-200 object-contain bg-slate-50"
+                    alt="Nota fiscal armazenada"
+                    className="max-h-[680px] w-auto rounded-lg border border-slate-200 object-contain bg-slate-50"
                   />
+                  <p className="text-[11px] font-mono text-slate-500">
+                    Hash SHA-256: {latestSubmission.fileHash || '—'}
+                  </p>
+                </div>
+              ) : (
+                <div className="p-8 rounded-lg border border-dashed border-slate-300 bg-slate-50 text-center space-y-2 text-xs text-slate-600">
+                  <FileText className="w-8 h-8 text-faetec-700 mx-auto" />
+                  <p className="font-semibold text-slate-800">
+                    Comprovante armazenado em formato PDF ou sem prévia de imagem local.
+                  </p>
+                  <p>
+                    Arquivo: <span className="font-mono">{latestSubmission.fileName || 'nota-fiscal.pdf'}</span> · Hash:{' '}
+                    <span className="font-mono">{(latestSubmission.fileHash || '—').slice(0, 32)}</span>
+                  </p>
+                  {latestSubmission.driveFileUrl && (
+                    <p className="pt-1">
+                      <a
+                        href={latestSubmission.driveFileUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-faetec-700 font-semibold hover:underline"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Visualizar arquivo completo no Google Drive</span>
+                      </a>
+                    </p>
+                  )}
                 </div>
               )}
             </div>
@@ -623,19 +1253,99 @@ export function SubmissionWizard({
             {(showAppealForm || step === 2) && (
               <div className="space-y-6">
                 {showAppealForm && (
-                  <div>
-                    <label htmlFor="appeal-notes" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      Justificativa / razões do recurso (Art. 7º § 1º)
-                    </label>
-                    <textarea
-                      id="appeal-notes"
-                      rows={4}
-                      value={appealNotes}
-                      onChange={(e) => setAppealNotes(e.target.value)}
-                      maxLength={1400}
-                      placeholder="Explique as correções realizadas ou envie abaixo uma nova Nota Fiscal legível/substitutiva..."
-                      className="w-full px-3 py-2.5 rounded-lg border border-slate-300 text-sm text-slate-900 focus:outline-none focus:border-faetec-700"
-                    />
+                  <div className="space-y-4 p-4 rounded-xl border border-slate-200 bg-slate-50/60">
+                    <div>
+                      <label htmlFor="mfr-info" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Informações complementares do fabricante (modelo exato, part number, RAM física, garantia, nº série)
+                      </label>
+                      <textarea
+                        id="mfr-info"
+                        rows={3}
+                        value={manufacturerInfo}
+                        onChange={(e) => setManufacturerInfo(e.target.value)}
+                        maxLength={1450}
+                        placeholder="Ex.: Samsung Galaxy Tab S9 FE Wi-Fi (SM-X510), 6 GB RAM física, 128 GB armazenamento, tela 10.9 polegadas, garantia nacional 12 meses..."
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:border-faetec-700"
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="mfr-url" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Link oficial do datasheet / site do fabricante (opcional)
+                      </label>
+                      <input
+                        id="mfr-url"
+                        type="url"
+                        value={manufacturerDatasheetUrl}
+                        onChange={(e) => setManufacturerDatasheetUrl(e.target.value)}
+                        maxLength={480}
+                        placeholder="https://www.fabricante.com.br/..."
+                        className="w-full h-10 px-3 rounded-lg border border-slate-300 bg-white text-xs font-mono text-slate-900 focus:outline-none focus:border-faetec-700"
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="appeal-notes" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        Observações / justificativa do reenvio ou recurso (Art. 7º § 1º)
+                      </label>
+                      <textarea
+                        id="appeal-notes"
+                        rows={3}
+                        value={appealNotes}
+                        onChange={(e) => setAppealNotes(e.target.value)}
+                        maxLength={1400}
+                        placeholder="Explique o motivo do reenvio da nota fiscal ou esclarecimentos adicionais..."
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:border-faetec-700"
+                      />
+                    </div>
+
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-700">
+                          Documentos complementares do fabricante (salvos em {DRIVE_ROOT_FOLDER_NAME}/{sanitizeCpfFolderName(latestSubmission?.userCpf || cpf)})
+                        </span>
+                        <input
+                          ref={supplementInputRef}
+                          type="file"
+                          multiple
+                          accept="image/jpeg,image/png,image/webp,application/pdf"
+                          onChange={(e) => {
+                            const picked = Array.from(e.target.files || []).filter(
+                              (f) => f.size <= 10 * 1024 * 1024
+                            );
+                            setSupplementFiles((prev) => [...prev, ...picked].slice(0, 4));
+                            e.target.value = '';
+                          }}
+                          className="hidden"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => supplementInputRef.current?.click()}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 bg-white text-slate-700 text-xs font-semibold rounded-lg hover:bg-slate-50 cursor-pointer"
+                        >
+                          <Paperclip className="w-3.5 h-3.5" />
+                          <span>Anexar ficha / PDF</span>
+                        </button>
+                      </div>
+                      {supplementFiles.length > 0 && (
+                        <ul className="divide-y divide-slate-200 border border-slate-200 rounded-lg bg-white text-xs">
+                          {supplementFiles.map((f, idx) => (
+                            <li key={`${f.name}-${idx}`} className="px-3 py-2 flex items-center justify-between gap-2">
+                              <span className="truncate text-slate-800">{f.name}</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSupplementFiles((prev) => prev.filter((_, i) => i !== idx))
+                                }
+                                className="text-red-700 hover:underline font-medium shrink-0 cursor-pointer"
+                              >
+                                Remover
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
                   </div>
                 )}
 
@@ -667,7 +1377,7 @@ export function SubmissionWizard({
                         Analisando Nota Fiscal com Inteligência Artificial...
                       </p>
                       <p className="text-xs text-slate-500 max-w-md">
-                        Verificando titularidade, data de emissão, valor, garantia e especificações mínimas do Anexo Único (incluindo RAM física mínima de {settings.tabletMinRamGb} GB para tablets).
+                        Extraindo fabricante e modelo, conferindo lista de autorizados, pesquisando datasheet e validando as especificações do Anexo Único (incluindo RAM física mínima de {settings.tabletMinRamGb} GB para tablets).
                       </p>
                     </div>
                   ) : (
@@ -726,7 +1436,12 @@ export function SubmissionWizard({
                       onClick={() => void handleAppealSubmit()}
                       className="inline-flex items-center gap-2 px-5 py-2.5 bg-faetec-700 text-white text-sm font-semibold rounded-lg hover:bg-faetec-800 disabled:opacity-50 cursor-pointer"
                     >
-                      <span>{submitting ? 'Enviando...' : 'Protocolar recurso'}</span>
+                      {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                      <span>
+                        {submitting
+                          ? uploadStatusMsg || 'Salvando...'
+                          : 'Salvar complementação / reenvio'}
+                      </span>
                     </button>
                   )}
                 </div>
@@ -746,25 +1461,25 @@ export function SubmissionWizard({
                 {/* Result Banner */}
                 <div
                   className={`p-4 rounded-xl border flex items-start gap-3 ${
-                    analysis.recommendedStatus === 'regular' && analysis.issues.length === 0
+                    effectivePreviewStatus === 'regular'
                       ? 'bg-green-50 border-green-200 text-green-900'
-                      : analysis.recommendedStatus === 'em_analise'
+                      : effectivePreviewStatus === 'em_analise'
                         ? 'bg-amber-50 border-amber-200 text-amber-900'
                         : 'bg-red-50 border-red-200 text-red-900'
                   }`}
                 >
-                  {analysis.recommendedStatus === 'regular' && analysis.issues.length === 0 ? (
+                  {effectivePreviewStatus === 'regular' ? (
                     <CheckCircle2 className="w-5 h-5 shrink-0 text-green-600 mt-0.5" />
-                  ) : analysis.recommendedStatus === 'em_analise' ? (
+                  ) : effectivePreviewStatus === 'em_analise' ? (
                     <AlertTriangle className="w-5 h-5 shrink-0 text-amber-600 mt-0.5" />
                   ) : (
                     <XCircle className="w-5 h-5 shrink-0 text-red-600 mt-0.5" />
                   )}
                   <div className="space-y-1">
                     <p className="text-sm font-bold">
-                      {analysis.recommendedStatus === 'regular' && analysis.issues.length === 0
+                      {effectivePreviewStatus === 'regular'
                         ? 'Pré-análise IA: Regular e conforme ao Decreto nº 50.585/2026'
-                        : analysis.recommendedStatus === 'em_analise'
+                        : effectivePreviewStatus === 'em_analise'
                           ? 'Pré-análise IA: Requer conferência complementar pela comissão'
                           : 'Pré-análise IA: Irregularidades encontradas na Nota Fiscal'}
                     </p>
@@ -798,7 +1513,7 @@ export function SubmissionWizard({
                 {/* Financial Balance */}
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 border-y border-slate-200 py-4">
                   <div>
-                    <p className="text-xs text-slate-500">Total elegível</p>
+                    <p className="text-xs text-slate-500">Total elegível (c/ impostos)</p>
                     <p className="text-base font-bold font-mono tabular-nums text-slate-900">
                       {formatBRL(eligibleSum)}
                     </p>
@@ -826,6 +1541,94 @@ export function SubmissionWizard({
                     </p>
                   </div>
                 </div>
+
+                {/* Newly Authorized Models Notice */}
+                {analysis.newlyAuthorizedModels && analysis.newlyAuthorizedModels.length > 0 && (
+                  <div className="p-4 rounded-lg border border-faetec-700/25 bg-faetec-50/70 text-xs text-slate-800 space-y-1">
+                    <p className="font-semibold text-faetec-800">
+                      Modelos incluídos na Lista de Equipamentos Autorizados
+                    </p>
+                    <p className="text-slate-600">
+                      Os equipamentos abaixo tiveram o datasheet validado conforme o Anexo Único e já foram incluídos automaticamente no catálogo (mesmo que esta prestação não seja concluída agora):
+                    </p>
+                    <ul className="list-disc pl-5 font-medium text-slate-800 pt-0.5">
+                      {analysis.newlyAuthorizedModels.map((nm, i) => (
+                        <li key={i}>
+                          {nm.manufacturer} {nm.model} ({CATEGORY_LABELS[nm.category]})
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {/* Extracted Equipment Details & Datasheet Verification */}
+                {items.length > 0 && (
+                  <div className="space-y-2">
+                    <h3 className="text-sm font-bold text-slate-900">
+                      Equipamentos identificados e validação de datasheet
+                    </h3>
+                    <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden bg-white">
+                      {items.map((it, idx) => (
+                        <div key={idx} className="px-4 py-3 text-xs flex flex-wrap items-start justify-between gap-3">
+                          <div className="space-y-1 min-w-0 flex-1">
+                            <p className="font-semibold text-slate-900">
+                              {it.manufacturer && it.model
+                                ? `${it.manufacturer} ${it.model}`
+                                : it.brandModel || it.description}{' '}
+                              <span className="font-normal text-slate-500">
+                                · {CATEGORY_LABELS[it.category]}
+                              </span>
+                            </p>
+                            <p className="text-slate-600 leading-relaxed">
+                              {it.datasheetSpecs || it.detectedSpecs || 'Sem especificações detalhadas'}
+                            </p>
+                            <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                              {it.approvedByCatalog && (
+                                <span className="text-faetec-700 font-semibold">
+                                  Aprovado automaticamente pela lista oficial
+                                </span>
+                              )}
+                              {!it.approvedByCatalog && it.datasheetChecked && (
+                                <span
+                                  className={`font-semibold ${
+                                    it.datasheetCompliant ? 'text-green-700' : 'text-amber-700'
+                                  }`}
+                                >
+                                  {it.datasheetCompliant
+                                    ? 'Datasheet oficial atende ao Decreto'
+                                    : 'Datasheet não confirmou conformidade integral'}
+                                </span>
+                              )}
+                              {it.datasheetUrl && (
+                                <a
+                                  href={it.datasheetUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-medium"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                  <span>Ver datasheet</span>
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <p className="font-mono tabular-nums font-semibold text-slate-900">
+                              {formatBRL(it.totalPrice)}
+                            </p>
+                            <p
+                              className={`font-semibold mt-0.5 ${
+                                it.eligible ? 'text-green-700' : 'text-red-700'
+                              }`}
+                            >
+                              {it.eligible ? 'Elegível' : 'Irregular'}
+                            </p>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {/* Checked Rules Checklist */}
                 <div className="space-y-2">
@@ -865,13 +1668,82 @@ export function SubmissionWizard({
                     className="inline-flex items-center gap-2 px-5 py-2.5 bg-faetec-700 text-white text-sm font-semibold rounded-lg hover:bg-faetec-800 disabled:opacity-50 cursor-pointer"
                   >
                     {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
-                    <span>{submitting ? 'Registrando protocolo...' : 'Confirmar e enviar prestação'}</span>
+                    <span>
+                      {submitting
+                        ? uploadStatusMsg || 'Registrando protocolo...'
+                        : 'Confirmar e enviar prestação'}
+                    </span>
                   </button>
                 </div>
               </div>
             )}
           </div>
         </section>
+      )}
+
+      {/* Delete & Resubmit Confirmation Modal */}
+      {showDeleteModal && latestSubmission && (
+        <div
+          className="no-print fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-lg overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900">
+                Excluir prestação e enviar nova
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowDeleteModal(false)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-6 space-y-4 text-sm text-slate-700">
+              <div className="flex items-start gap-2.5 p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-900">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-red-600 mt-0.5" />
+                <span>
+                  O protocolo <strong className="font-mono">{latestSubmission.protocol}</strong> será removido permanentemente, a chave da NF-e será liberada e você retornará à etapa inicial para enviar uma nova prestação de contas. Esta ação fica registrada na auditoria.
+                </span>
+              </div>
+              <div>
+                <label htmlFor="delete-sub-reason" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Motivo da exclusão (opcional, registrado na auditoria)
+                </label>
+                <textarea
+                  id="delete-sub-reason"
+                  rows={3}
+                  maxLength={500}
+                  value={deleteReason}
+                  onChange={(e) => setDeleteReason(e.target.value)}
+                  placeholder="Ex.: Enviei a nota fiscal errada / arquivo cortado e vou enviar a NF-e correta."
+                  className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs focus:outline-none focus:border-faetec-700"
+                />
+              </div>
+            </div>
+            <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={deletingSub}
+                onClick={() => setShowDeleteModal(false)}
+                className="px-4 py-2 border border-slate-300 bg-white text-slate-700 text-xs font-medium rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={deletingSub}
+                onClick={() => void handleConfirmDeleteSubmission()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 bg-red-600 text-white text-xs font-semibold rounded-lg hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+              >
+                {deletingSub && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{deletingSub ? 'Excluindo...' : 'Confirmar exclusão'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

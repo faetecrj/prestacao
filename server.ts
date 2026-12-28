@@ -12,12 +12,27 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 
+const OPENROUTER_API_KEY =
+  process.env.openrouter || process.env.OPENROUTER || process.env.OPENROUTER_API_KEY;
+const OPENROUTER_MODEL =
+  process.env.OPENROUTER_MODEL || 'nvidia/nemotron-3.5-super-vl:free';
+
 const GEMINI_API_KEY =
   process.env.prestacao || process.env.PRESTACAO || process.env.GEMINI_API_KEY;
 
 const ai = new GoogleGenAI({
   apiKey: GEMINI_API_KEY,
   httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+});
+
+const AuthorizedModelInputSchema = z.object({
+  id: z.string().min(1).max(128),
+  manufacturer: z.string().min(1).max(100),
+  model: z.string().min(1).max(160),
+  normalizedKey: z.string().max(180).optional(),
+  category: z.enum(['notebook', 'desktop', 'tablet']),
+  specsSummary: z.string().max(1000).optional(),
+  datasheetUrl: z.string().max(500).optional(),
 });
 
 const AnalyzeRequestSchema = z.object({
@@ -34,7 +49,28 @@ const AnalyzeRequestSchema = z.object({
   submissionEndDate: z.string().max(20).optional(),
   quotaAmount: z.number().min(1).max(100000).optional(),
   tabletMinRamGb: z.number().min(4).max(64).optional(),
+  authorizedModels: z.array(AuthorizedModelInputSchema).max(300).optional(),
 });
+
+const DatasheetResearchRequestSchema = z.object({
+  manufacturer: z.string().min(1).max(100),
+  model: z.string().min(1).max(160),
+  category: z.enum(['notebook', 'desktop', 'tablet']),
+  tabletMinRamGb: z.number().min(4).max(64).optional(),
+});
+
+type AuthorizedModelInput = z.infer<typeof AuthorizedModelInputSchema>;
+
+interface DatasheetResearchResult {
+  manufacturer: string;
+  model: string;
+  category: 'notebook' | 'desktop' | 'tablet';
+  compliant: boolean;
+  specsSummary: string;
+  datasheetUrl: string;
+  issues: string[];
+  sourceFound: boolean;
+}
 
 const ANALYSIS_SCHEMA = {
   type: 'object',
@@ -58,6 +94,8 @@ const ANALYSIS_SCHEMA = {
             type: 'string',
             enum: ['notebook', 'desktop', 'tablet', 'nao_permitido'],
           },
+          manufacturer: { type: 'string', description: 'Fabricante/marca do equipamento (ex.: Dell, Lenovo, Samsung, Apple, Acer, HP, Asus). Vazio se não identificável.' },
+          model: { type: 'string', description: 'Modelo exato ou código comercial/part number do equipamento (ex.: Inspiron 15 3520, Galaxy Tab S9 FE SM-X510). Vazio se não identificável.' },
           brandModel: { type: 'string' },
           quantity: { type: 'number' },
           unitPrice: { type: 'number' },
@@ -73,6 +111,8 @@ const ANALYSIS_SCHEMA = {
         required: [
           'description',
           'category',
+          'manufacturer',
+          'model',
           'brandModel',
           'quantity',
           'unitPrice',
@@ -143,8 +183,9 @@ Analise o documento enviado com extremo rigor técnico e jurídico, respondendo 
 
 REGRAS OFICIAIS DO DECRETO Nº 50.585/2026:
 1. VALOR DA COTA (Art. 1º e Art. 2º § 5º): R$ ${params.quotaAmount.toFixed(2)}.
-   - Se o valor elegível for >= R$ ${params.quotaAmount.toFixed(2)}, a cota é integralmente aplicada (excedente por conta do servidor, não é irregularidade).
-   - Se o valor elegível for < R$ ${params.quotaAmount.toFixed(2)}, sinalize alerta/observação de restituição parcial da diferença ao erário (Art. 7º).
+   - **INCLUA SEMPRE OS IMPOSTOS NO VALOR TOTAL E NOS ITENS**: NÃO exclua ICMS, ICMS-ST, IPI, PIS, COFINS, FCP, DIFAL, tributos destacados ou frete destacado na NF-e. O campo "totalAmount" deve refletir o **Valor Total da Nota Fiscal (vNF, com todos os impostos inclusos)**. Da mesma forma, inclua os impostos incidentes nos campos "unitPrice" e "totalPrice" dos itens elegíveis.
+   - Se o valor total elegível (com impostos inclusos) for **maior ou igual a R$ ${params.quotaAmount.toFixed(2)}** e as especificações e demais regras estiverem corretas, a cota é integralmente quitada (excedente por conta do servidor): **classifique obrigatoriamente como recommendedStatus: "regular" e compliant: true**. NUNCA gere erro, pendência, alerta ou falha pelo fato de o valor ultrapassar R$ ${params.quotaAmount.toFixed(2)} ou por haver impostos destacados.
+   - Se o valor elegível (com impostos inclusos) for < R$ ${params.quotaAmount.toFixed(2)}, sinalize alerta/observação de restituição parcial da diferença ao erário (Art. 7º).
 2. DATA DE EMISSÃO (Art. 6º § 2º): Despesas elegíveis a partir de ${params.eligibleStartDate} até ${params.submissionEndDate}. Datas anteriores a ${params.eligibleStartDate} ou posteriores ao prazo são IRREGULARES.
 3. TITULARIDADE (Art. 6º § 3º): A NF-e deve estar emitida em nome e CPF do servidor beneficiário.
    ${params.expectedUserName ? `- Nome esperado do servidor: "${params.expectedUserName}".` : ''}
@@ -164,7 +205,614 @@ REGRAS OFICIAIS DO DECRETO Nº 50.585/2026:
    - Se o documento NÃO for uma Nota Fiscal (ou estiver ilegível/cortado), marque recommendedStatus: "irregular" e explique claramente.
    - Se a especificação na descrição abreviada da NF-e comprovar claramente que NÃO atende ao mínimo (ex.: "4GB RAM", "HD 1TB sem SSD", "128GB em notebook", "tela 13.3", "smartphone"), marque como "irregular" citando o item do Anexo Único descumprido.
    - Se a NF-e não detalhar sub-especificações secundárias (como Bluetooth ou webcam), não invente erro fatal — registre um alerta de conferência ("alerta") e use "em_analise" se houver dúvida técnica relevante ou "regular" se o modelo conhecido e os dados principais (categoria, data, CPF, valor, CPU/RAM/SSD/tela) estiverem conformes.
-   - Jamais invente números de CPF, CNPJ ou chave de acesso que não estejam visíveis no documento.`;
+   - Sempre extraia separadamente o campo "manufacturer" (fabricante/marca) e o campo "model" (modelo comercial ou código exato do fabricante) de cada item elegível para conferência de datasheet e lista de modelos autorizados.
+   - Jamais invente números de CPF, CNPJ ou chave de acesso que não estejam visíveis no documento.
+   - NUNCA exclua impostos (ICMS, IPI, ST, PIS, COFINS, etc.) do valor total da NF-e e NUNCA marque como irregular ou em_analise apenas porque o valor total ultrapassa R$ ${params.quotaAmount.toFixed(2)}.`;
+}
+
+function extractJsonObject(rawText: string): unknown {
+  const cleaned = rawText
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start !== -1 && end > start) {
+      return JSON.parse(cleaned.slice(start, end + 1));
+    }
+    throw new Error('A resposta do modelo não retornou um JSON válido.');
+  }
+}
+
+function normalizeModelKeyServer(manufacturer: string, model: string): string {
+  return `${manufacturer} ${model}`
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .slice(0, 160);
+}
+
+function inferManufacturerAndModel(manufacturerRaw: string, modelRaw: string, brandModel: string, description: string) {
+  let manufacturer = manufacturerRaw.trim();
+  let model = modelRaw.trim();
+  const fallback = (brandModel || description || '').trim();
+
+  if (!manufacturer && fallback) {
+    const knownBrands = [
+      'Samsung',
+      'Apple',
+      'Dell',
+      'Lenovo',
+      'Acer',
+      'Asus',
+      'HP',
+      'LG',
+      'Positivo',
+      'Vaio',
+      'Multilaser',
+      'Multi',
+      'Xiaomi',
+      'Motorola',
+      'Huawei',
+      'Microsoft',
+      'Avell',
+      'MSI',
+      'Gigabyte',
+      'Intel',
+    ];
+    const lowerFallback = fallback.toLowerCase();
+    const hit = knownBrands.find((b) => new RegExp(`\\b${b.toLowerCase()}\\b`).test(lowerFallback));
+    if (hit) {
+      manufacturer = hit;
+      if (!model) {
+        model = fallback.replace(new RegExp(`\\b${hit}\\b`, 'i'), '').trim().replace(/^[-–—:/\s]+/, '');
+      }
+    } else {
+      const parts = fallback.split(/\s+/);
+      if (parts.length >= 2) {
+        manufacturer = parts[0];
+        if (!model) model = parts.slice(1).join(' ');
+      }
+    }
+  }
+
+  if (manufacturer && !model && fallback) {
+    model = fallback.replace(new RegExp(`^${manufacturer.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i'), '').trim().replace(/^[-–—:/\s]+/, '');
+  }
+
+  return {
+    manufacturer: manufacturer.slice(0, 100),
+    model: model.slice(0, 160),
+  };
+}
+
+function findAuthorizedCatalogMatch(
+  item: {
+    category: 'notebook' | 'desktop' | 'tablet' | 'nao_permitido';
+    manufacturer: string;
+    model: string;
+    brandModel: string;
+    description: string;
+  },
+  authorizedModels: AuthorizedModelInput[]
+): AuthorizedModelInput | null {
+  if (item.category === 'nao_permitido' || authorizedModels.length === 0) return null;
+
+  const itemKey = normalizeModelKeyServer(item.manufacturer, item.model);
+  const fullTextKey = normalizeModelKeyServer('', `${item.brandModel} ${item.description}`);
+
+  for (const entry of authorizedModels) {
+    if (entry.category !== item.category) continue;
+    const entryKey = entry.normalizedKey || normalizeModelKeyServer(entry.manufacturer, entry.model);
+    if (!entryKey) continue;
+
+    if (itemKey && (itemKey === entryKey || itemKey.includes(entryKey) || entryKey.includes(itemKey))) {
+      return entry;
+    }
+
+    const entryTokens = entryKey.split(' ').filter((t) => t.length >= 2);
+    if (entryTokens.length >= 2 && entryTokens.every((tok) => fullTextKey.includes(tok))) {
+      return entry;
+    }
+  }
+
+  return null;
+}
+
+function isSafeHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+const NON_SPEC_EXCLUSION_REGEX =
+  /\b(cpf|cnpj|nome|titular|destinat[aá]ri[oa]|terceir[oa]|data|emiss[aã]o|prazo|chave|acesso|n[uú]mero|duplic|nota\s+fiscal|danfe|ileg[ií]vel|cortad[oa]|documento|inv[aá]lid[oa]|cota|valor|restitu|excedente|saldo|n[aã]o\s+permitid[oa]|celular|smartphone|impressora|monitor\s+avulso|perif[eé]ric[oa]|acess[oó]ri[oa]|licen[cç]a|software|antiv[ií]rus|servi[cç]o|cabo)\b/i;
+
+const SPEC_KEYWORDS_REGEX =
+  /\b(especifica[cç][aãõoe]s?|anexo\s+[uú]nico|datasheet|ficha\s+t[eé]cnica|ram|mem[oó]ria|ssd|hd|armazenamento|processador|cpu|core|ryzen|n[uú]cleos?|octa|tela|display|full\s*hd|1920|polegadas?|resolu[cç][aã]o|wi-?fi|802\.11|bluetooth|usb|hdmi|displayport|webcam|c[aâ]mera|bateria|mah|teclado|abnt|bivolt|carregador|sistema\s+operacional|windows|linux|chromeos|android|ipados|garantia|configura[cç][aã]o|hardware|requisitos?\s+t[eé]cnic[oa]s?|sub-?especifica|secund[aá]ri[oa]s?|ethernet|rj-?45|mouse|[aá]udio|microfone|alto-?falante|touch)\b/i;
+
+function isTechnicalSpecIssue(text: string): boolean {
+  if (!text) return false;
+  if (NON_SPEC_EXCLUSION_REGEX.test(text)) return false;
+  return SPEC_KEYWORDS_REGEX.test(text);
+}
+
+function isTechnicalSpecRule(rule: string, detail: string): boolean {
+  const combined = `${rule} ${detail}`;
+  if (/\b(cpf|cnpj|titular|destinat|data|emiss|prazo|chave|duplic|valor|cota|restitu|excedente|categoria|permitid|legib|autentic|documento)\b/i.test(rule)) {
+    return false;
+  }
+  if (NON_SPEC_EXCLUSION_REGEX.test(detail) && !SPEC_KEYWORDS_REGEX.test(rule)) {
+    return false;
+  }
+  return SPEC_KEYWORDS_REGEX.test(combined);
+}
+
+const TAX_OR_EXCESS_BLOCK_REGEX =
+  /\b(cpf|cnpj|titular|destinat[aá]ri[oa]|terceir[oa]|data|emiss[aã]o|prazo|chave|acesso|duplic|ileg[ií]vel|cortad[oa]|documento\s+inv[aá]lid|n[aã]o\s+permitid[oa]|celular|smartphone|impressora|monitor\s+avulso|perif[eé]ric[oa]|acess[oó]ri[oa]|licen[cç]a|software|antiv[ií]rus|servi[cç]o|inferior|abaixo\s+d[aeo]|menor\s+que|restitu[ií]r|restitui[cç][aã]o|devolu[cç][aã]o|diferen[cç]a\s+a\s+devolver)\b/i;
+
+const TAX_OR_EXCESS_REGEX =
+  /\b(imposto|tributo|icms|icms-?st|ipi|pis|cofins|fcp|difal|al[ií]quota|valor\s+l[ií]quido|sem\s+impostos?|excedente|ultrapassa|excede|acima\s+d[aeo]\s+(?:cota|teto|limite|r\$\s*5)|superior\s+[aà]\s+(?:cota|teto|limite|r\$\s*5)|maior\s+que\s+(?:a\s+cota|o\s+teto|r\$\s*5)|teto\s+d[aeo]\s+(?:cota|programa|decreto)|valor\s+acima)\b/i;
+
+function isTaxOrExceedingQuotaIssue(text: string): boolean {
+  if (!text) return false;
+  if (TAX_OR_EXCESS_BLOCK_REGEX.test(text)) return false;
+  return TAX_OR_EXCESS_REGEX.test(text);
+}
+
+function isTaxOrExceedingQuotaRule(rule: string, detail: string): boolean {
+  const combined = `${rule} ${detail}`;
+  if (TAX_OR_EXCESS_BLOCK_REGEX.test(combined)) return false;
+  return TAX_OR_EXCESS_REGEX.test(combined);
+}
+
+function computeEligibleWithTaxesServer(
+  items: Array<{ eligible: boolean; category: string; totalPrice: number }>,
+  invoiceTotalAmount: number
+): number {
+  const totalInv = Math.max(0, Number(invoiceTotalAmount) || 0);
+  const eligibleItems = items.filter((i) => i.eligible && i.category !== 'nao_permitido');
+  const eligibleSum = eligibleItems.reduce((sum, i) => sum + (Number(i.totalPrice) || 0), 0);
+  const allItemsSum = items.reduce((sum, i) => sum + (Number(i.totalPrice) || 0), 0);
+  const hasDisallowed = items.some((i) => !i.eligible || i.category === 'nao_permitido');
+
+  if (eligibleItems.length === 0) return 0;
+  if (!hasDisallowed && totalInv > eligibleSum) {
+    return totalInv;
+  }
+  if (totalInv > allItemsSum && allItemsSum > 0) {
+    const taxDelta = totalInv - allItemsSum;
+    return Number((eligibleSum + taxDelta * (eligibleSum / allItemsSum)).toFixed(2));
+  }
+  return eligibleSum;
+}
+
+function normalizeAnalysisResult(raw: unknown) {
+  const data = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const validCategories = ['notebook', 'desktop', 'tablet', 'nao_permitido'] as const;
+  const validRecommended = ['regular', 'irregular', 'em_analise'] as const;
+  const validRuleStatus = ['ok', 'alerta', 'falha'] as const;
+
+  const rawItems = Array.isArray(data.items) ? data.items : [];
+  const items = rawItems.slice(0, 20).map((it) => {
+    const obj = (it && typeof it === 'object' ? it : {}) as Record<string, unknown>;
+    const cat = String(obj.category || 'nao_permitido').toLowerCase();
+    const description = String(obj.description || '');
+    const brandModel = String(obj.brandModel || description || '');
+    const inferred = inferManufacturerAndModel(
+      String(obj.manufacturer || ''),
+      String(obj.model || ''),
+      brandModel,
+      description
+    );
+    return {
+      description,
+      category: validCategories.includes(cat as (typeof validCategories)[number])
+        ? (cat as (typeof validCategories)[number])
+        : 'nao_permitido',
+      manufacturer: inferred.manufacturer,
+      model: inferred.model,
+      brandModel: brandModel || `${inferred.manufacturer} ${inferred.model}`.trim(),
+      quantity: Math.max(1, Number(obj.quantity) || 1),
+      unitPrice: Math.max(0, Number(obj.unitPrice) || 0),
+      totalPrice: Math.max(0, Number(obj.totalPrice) || Number(obj.unitPrice) || 0),
+      warrantyMonths: Math.max(0, Number(obj.warrantyMonths) || 0),
+      detectedSpecs: String(obj.detectedSpecs || ''),
+      eligible: Boolean(obj.eligible),
+      issues: Array.isArray(obj.issues) ? obj.issues.map(String) : [],
+      approvedByCatalog: false,
+      catalogMatchId: '',
+      datasheetChecked: false,
+      datasheetCompliant: false,
+      datasheetUrl: '',
+      datasheetSpecs: '',
+      newlyApprovedForCatalog: false,
+    };
+  });
+
+  const rawIssues = Array.isArray(data.issues) ? data.issues.map(String) : [];
+  const rawRules = Array.isArray(data.checkedRules) ? data.checkedRules : [];
+  const checkedRules = rawRules.slice(0, 30).map((r) => {
+    const obj = (r && typeof r === 'object' ? r : {}) as Record<string, unknown>;
+    const st = String(obj.status || 'alerta').toLowerCase();
+    return {
+      rule: String(obj.rule || 'Regra do Decreto'),
+      status: validRuleStatus.includes(st as (typeof validRuleStatus)[number])
+        ? (st as (typeof validRuleStatus)[number])
+        : 'alerta',
+      detail: String(obj.detail || ''),
+    };
+  });
+
+  const rec = String(data.recommendedStatus || '').toLowerCase();
+  const recommendedStatus = validRecommended.includes(rec as (typeof validRecommended)[number])
+    ? (rec as (typeof validRecommended)[number])
+    : rawIssues.length > 0
+      ? 'irregular'
+      : 'em_analise';
+
+  return {
+    invoiceNumber: String(data.invoiceNumber || ''),
+    invoiceAccessKey: String(data.invoiceAccessKey || '').replace(/\D/g, ''),
+    issuerName: String(data.issuerName || ''),
+    issuerCnpj: String(data.issuerCnpj || ''),
+    issueDate: String(data.issueDate || ''),
+    buyerNameOnInvoice: String(data.buyerNameOnInvoice || ''),
+    buyerCpfOnInvoice: String(data.buyerCpfOnInvoice || ''),
+    totalAmount: Math.max(0, Number(data.totalAmount) || 0),
+    items,
+    compliant: Boolean(data.compliant && rawIssues.length === 0),
+    recommendedStatus,
+    summary: String(data.summary || 'Análise concluída pelo modelo de IA.'),
+    issues: rawIssues,
+    checkedRules,
+    confidence: Math.min(100, Math.max(0, Number(data.confidence) || 0)),
+    datasheetSearchUsed: false,
+    newlyAuthorizedModels: [] as Array<{
+      manufacturer: string;
+      model: string;
+      category: 'notebook' | 'desktop' | 'tablet';
+      specsSummary: string;
+      datasheetUrl: string;
+    }>,
+  };
+}
+
+async function analyzeWithOpenRouter(params: {
+  dataUrl: string;
+  mimeType: string;
+  systemInstruction: string;
+}) {
+  const jsonTemplateInstruction = `${params.systemInstruction}
+
+FORMATO DE RESPOSTA OBRIGATÓRIO:
+Responda APENAS com um objeto JSON válido (sem texto extra antes ou depois), seguindo exatamente esta estrutura:
+{
+  "invoiceNumber": "string",
+  "invoiceAccessKey": "string (44 dígitos sem espaços ou vazio)",
+  "issuerName": "string",
+  "issuerCnpj": "string",
+  "issueDate": "YYYY-MM-DD",
+  "buyerNameOnInvoice": "string",
+  "buyerCpfOnInvoice": "string",
+  "totalAmount": number,
+  "items": [
+    {
+      "description": "string",
+      "category": "notebook" | "desktop" | "tablet" | "nao_permitido",
+      "manufacturer": "string",
+      "model": "string",
+      "brandModel": "string",
+      "quantity": number,
+      "unitPrice": number,
+      "totalPrice": number,
+      "warrantyMonths": number,
+      "detectedSpecs": "string",
+      "eligible": boolean,
+      "issues": ["string"]
+    }
+  ],
+  "compliant": boolean,
+  "recommendedStatus": "regular" | "irregular" | "em_analise",
+  "summary": "string",
+  "issues": ["string"],
+  "checkedRules": [
+    { "rule": "string", "status": "ok" | "alerta" | "falha", "detail": "string" }
+  ],
+  "confidence": number
+}`;
+
+  const userContent =
+    params.mimeType === 'application/pdf'
+      ? [
+          {
+            type: 'text',
+            text: 'Analise esta Nota Fiscal (NF-e / DANFE) em conformidade integral com o Decreto Estadual nº 50.585/2026 e seu Anexo Único. Extraia os dados fiscais, classifique cada item e retorne exclusivamente o JSON solicitado.',
+          },
+          {
+            type: 'file',
+            file: {
+              filename: 'nota-fiscal.pdf',
+              file_data: params.dataUrl,
+            },
+          },
+        ]
+      : [
+          {
+            type: 'text',
+            text: 'Analise esta Nota Fiscal (NF-e / DANFE) em conformidade integral com o Decreto Estadual nº 50.585/2026 e seu Anexo Único. Extraia os dados fiscais, classifique cada item e retorne exclusivamente o JSON solicitado.',
+          },
+          {
+            type: 'image_url',
+            image_url: {
+              url: params.dataUrl,
+            },
+          },
+        ];
+
+  const payload: Record<string, unknown> = {
+    model: OPENROUTER_MODEL,
+    messages: [
+      { role: 'system', content: jsonTemplateInstruction },
+      { role: 'user', content: userContent },
+    ],
+    temperature: 0.1,
+  };
+
+  if (params.mimeType === 'application/pdf') {
+    payload.plugins = [{ id: 'file-parser', pdf: { engine: 'pdf-text' } }];
+  }
+
+  const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${OPENROUTER_API_KEY}`,
+      'Content-Type': 'application/json',
+      'HTTP-Referer': process.env.APP_URL || 'http://localhost:3000',
+      'X-Title': 'Cota Tecnológica FAETEC',
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (!response.ok) {
+    const errBody = await response.text().catch(() => '');
+    throw new Error(`OpenRouter (${response.status}): ${errBody.slice(0, 400)}`);
+  }
+
+  const json = (await response.json()) as {
+    choices?: Array<{
+      message?: { content?: string | Array<{ type?: string; text?: string }> };
+    }>;
+  };
+
+  const content = json.choices?.[0]?.message?.content;
+  const outputText =
+    typeof content === 'string'
+      ? content.trim()
+      : Array.isArray(content)
+        ? content
+            .map((part) => (part?.type === 'text' && part.text ? part.text : ''))
+            .join('')
+            .trim()
+        : '';
+
+  if (!outputText) {
+    throw new Error('O OpenRouter não retornou conteúdo para este documento.');
+  }
+
+  return normalizeAnalysisResult(extractJsonObject(outputText));
+}
+
+function buildDatasheetPrompt(params: {
+  manufacturer: string;
+  model: string;
+  category: 'notebook' | 'desktop' | 'tablet';
+  tabletMinRamGb: number;
+}): string {
+  const categorySpec =
+    params.category === 'notebook'
+      ? 'NOTEBOOK: CPU Intel Core i3, AMD Ryzen 3 ou equiv.; RAM >= 8 GB; SSD >= 256 GB; Tela >= 14" Full HD (1920x1080); Wi-Fi 802.11ac+ e Bluetooth; mín. 2 USB (1 USB 3.0+); vídeo HDMI/DP/USB-C; webcam HD 720p; áudio; teclado ABNT/ABNT2; bivolt; SO vigente; garantia 12m.'
+      : params.category === 'desktop'
+        ? 'DESKTOP: CPU Intel Core i3, AMD Ryzen 3 ou equiv.; RAM >= 8 GB; SSD >= 256 GB; Ethernet RJ-45 + Wi-Fi ac+; vídeo HDMI/DP/USB-C; mín. 4 USB (2 USB 3.0+); áudio; teclado ABNT/ABNT2 + mouse; monitor LED >= 21,5" Full HD; SO vigente; garantia 12m.'
+        : `TABLET: Tela touch >= 10,5"; CPU >= 8 núcleos; RAM FÍSICA >= ${params.tabletMinRamGb} GB (RAM virtual/expandida NÃO conta!); Armazenamento >= 128 GB; Wi-Fi ac+ e Bluetooth 5.0+; USB-C; câmera traseira >= 8 MP e frontal >= 5 MP; bateria >= 8h ou 7.000 mAh; SO vigente; garantia 12m.`;
+
+  return `Você é um auditor técnico da FAETEC/RJ. Pesquise o datasheet / ficha técnica oficial do equipamento:
+- Categoria: ${params.category.toUpperCase()}
+- Fabricante: ${params.manufacturer}
+- Modelo: ${params.model}
+
+Compare as especificações reais encontradas com o Anexo Único do Decreto Estadual nº 50.585/2026:
+${categorySpec}
+
+Responda APENAS com um objeto JSON válido (sem texto extra):
+{
+  "manufacturer": "string",
+  "model": "string",
+  "compliant": boolean,
+  "sourceFound": boolean,
+  "datasheetUrl": "URL oficial do datasheet ou página técnica (vazio se não encontrada)",
+  "specsSummary": "Resumo técnico objetivo em português (CPU, RAM física, armazenamento, tela, conectividade, bateria/câmeras, garantia)",
+  "issues": ["Lista de requisitos do Anexo Único NÃO atendidos; vazio se conforme"]
+}
+Regras:
+- Se as especificações oficiais confirmadas atenderem ao Anexo Único, retorne "compliant": true, "sourceFound": true e "issues": [] (vazio — não inclua observações nem pendências técnicas).
+- Se não for possível confirmar com segurança as especificações do modelo exato (ex.: múltiplas variantes com RAM diferente sem part number), marque "compliant": false, "sourceFound": false e explique em "issues".
+- Nunca invente URLs falsas.`;
+}
+
+function normalizeDatasheetResult(
+  raw: unknown,
+  fallback: {
+    manufacturer: string;
+    model: string;
+    category: 'notebook' | 'desktop' | 'tablet';
+  },
+  citationUrl = ''
+): DatasheetResearchResult {
+  const data = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const rawUrl = String(data.datasheetUrl || '').trim();
+  const safeUrl = isSafeHttpUrl(rawUrl)
+    ? rawUrl.slice(0, 500)
+    : isSafeHttpUrl(citationUrl)
+      ? citationUrl.slice(0, 500)
+      : '';
+  const issues = Array.isArray(data.issues)
+    ? data.issues.map((s) => String(s).slice(0, 300)).filter(Boolean).slice(0, 10)
+    : [];
+  const sourceFound = Boolean(data.sourceFound || safeUrl);
+  const compliant = Boolean(data.compliant) && issues.length === 0 && sourceFound;
+
+  return {
+    manufacturer: String(data.manufacturer || fallback.manufacturer).trim().slice(0, 100),
+    model: String(data.model || fallback.model).trim().slice(0, 160),
+    category: fallback.category,
+    compliant,
+    specsSummary: String(data.specsSummary || '').trim().slice(0, 950),
+    datasheetUrl: safeUrl,
+    issues,
+    sourceFound,
+  };
+}
+
+async function callOpenRouterDatasheet(
+  prompt: string,
+  useWebPlugin: boolean
+): Promise<{ text: string; citationUrl: string }> {
+  const payload: Record<string, unknown> = {
+    model: OPENROUTER_MODEL,
+    messages: [
+      {
+        role: 'system',
+        content: 'Retorne exclusivamente JSON válido em Português do Brasil.',
+      },
+      { role: 'user', content: prompt },
+    ],
+    temperature: 0.1,
+  };
+  if (useWebPlugin) {
+    payload.plugins = [{ id: 'web', max_results: 4 }];
+  }
+
+  const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${OPENROUTER_API_KEY}`,
+      'Content-Type': 'application/json',
+      'HTTP-Referer': process.env.APP_URL || 'http://localhost:3000',
+      'X-Title': 'Cota Tecnológica FAETEC',
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '');
+    throw new Error(`OpenRouter datasheet (${response.status}): ${errText.slice(0, 300)}`);
+  }
+
+  const json = (await response.json()) as {
+    choices?: Array<{
+      message?: {
+        content?: string | Array<{ type?: string; text?: string }>;
+        annotations?: Array<{ type?: string; url_citation?: { url?: string } }>;
+      };
+    }>;
+  };
+
+  const msg = json.choices?.[0]?.message;
+  const content = msg?.content;
+  const text =
+    typeof content === 'string'
+      ? content.trim()
+      : Array.isArray(content)
+        ? content
+            .map((part) => (part?.type === 'text' && part.text ? part.text : ''))
+            .join('')
+            .trim()
+        : '';
+
+  const citationUrl =
+    msg?.annotations?.find((a) => a.type === 'url_citation' && a.url_citation?.url)?.url_citation
+      ?.url || '';
+
+  return { text, citationUrl };
+}
+
+async function researchDatasheetOnline(params: {
+  manufacturer: string;
+  model: string;
+  category: 'notebook' | 'desktop' | 'tablet';
+  tabletMinRamGb: number;
+}): Promise<DatasheetResearchResult> {
+  const prompt = buildDatasheetPrompt(params);
+
+  if (OPENROUTER_API_KEY) {
+    let rawOut: { text: string; citationUrl: string } | null = null;
+    try {
+      rawOut = await callOpenRouterDatasheet(prompt, true);
+    } catch (webErr) {
+      console.warn(
+        'OpenRouter web plugin unavailable for datasheet lookup, retrying without plugin:',
+        webErr instanceof Error ? webErr.message : webErr
+      );
+      try {
+        rawOut = await callOpenRouterDatasheet(prompt, false);
+      } catch (plainErr) {
+        console.error(
+          'OpenRouter datasheet lookup failed:',
+          plainErr instanceof Error ? plainErr.message : plainErr
+        );
+      }
+    }
+
+    if (rawOut?.text) {
+      try {
+        return normalizeDatasheetResult(
+          extractJsonObject(rawOut.text),
+          params,
+          rawOut.citationUrl
+        );
+      } catch (parseErr) {
+        console.warn('Datasheet JSON parse error:', parseErr);
+      }
+    }
+  } else if (GEMINI_API_KEY) {
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: prompt,
+        tools: [{ type: 'google_search' }],
+        store: false,
+      });
+      const text = interaction.output_text?.trim();
+      if (text) {
+        return normalizeDatasheetResult(extractJsonObject(text), params);
+      }
+    } catch (err) {
+      console.error(
+        'Gemini datasheet lookup failed:',
+        err instanceof Error ? err.message : err
+      );
+    }
+  }
+
+  return {
+    manufacturer: params.manufacturer,
+    model: params.model,
+    category: params.category,
+    compliant: false,
+    specsSummary: '',
+    datasheetUrl: '',
+    issues: ['Não foi possível consultar automaticamente o datasheet deste modelo no momento.'],
+    sourceFound: false,
+  };
 }
 
 async function startServer() {
@@ -185,10 +833,10 @@ async function startServer() {
       return;
     }
 
-    if (!GEMINI_API_KEY) {
+    if (!OPENROUTER_API_KEY && !GEMINI_API_KEY) {
       res.status(503).json({
         error:
-          'A chave de inteligência artificial (prestacao / GEMINI_API_KEY) não está configurada neste ambiente.',
+          'Nenhuma chave de IA está configurada neste ambiente (cadastre "openrouter" em Settings > Secrets).',
       });
       return;
     }
@@ -202,12 +850,14 @@ async function startServer() {
       submissionEndDate = '2027-05-01',
       quotaAmount = 5000,
       tabletMinRamGb = 6,
+      authorizedModels = [],
     } = parsed.data;
 
-    // Strip data URL prefix if present
+    // Strip data URL prefix if present and rebuild normalized dataUrl
     const rawBase64 = fileBase64.includes(',')
       ? fileBase64.slice(fileBase64.indexOf(',') + 1)
       : fileBase64;
+    const dataUrl = `data:${mimeType};base64,${rawBase64}`;
 
     const systemInstruction = buildSystemInstruction({
       eligibleStartDate,
@@ -218,71 +868,281 @@ async function startServer() {
       expectedUserCpf,
     });
 
-    const mediaBlock =
-      mimeType === 'application/pdf'
-        ? { type: 'document' as const, mime_type: mimeType, data: rawBase64 }
-        : { type: 'image' as const, mime_type: mimeType, data: rawBase64 };
-
     try {
-      const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
-        system_instruction: systemInstruction,
-        input: [
-          mediaBlock,
-          {
-            type: 'text',
-            text: 'Analise esta Nota Fiscal (NF-e / DANFE) em conformidade integral com o Decreto Estadual nº 50.585/2026 e seu Anexo Único. Extraia os dados fiscais, classifique cada item e aponte objetivamente quaisquer irregularidades ou alertas.',
-          },
-        ],
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: ANALYSIS_SCHEMA,
-        },
-        generation_config: {
-          thinking_level: 'medium',
-        },
-        store: false,
-      });
+      let result: ReturnType<typeof normalizeAnalysisResult>;
+      let providerUsed: 'openrouter' | 'gemini' = 'openrouter';
+      let modelUsed = OPENROUTER_MODEL;
 
-      const outputText = interaction.output_text?.trim();
-      if (!outputText) {
-        res.status(502).json({
-          error: 'A IA não retornou uma análise estruturada para este documento.',
+      if (OPENROUTER_API_KEY) {
+        result = await analyzeWithOpenRouter({
+          dataUrl,
+          mimeType,
+          systemInstruction,
         });
-        return;
+      } else {
+        providerUsed = 'gemini';
+        modelUsed = 'gemini-helium';
+        const mediaBlock =
+          mimeType === 'application/pdf'
+            ? { type: 'document' as const, mime_type: mimeType, data: rawBase64 }
+            : { type: 'image' as const, mime_type: mimeType, data: rawBase64 };
+
+        const interaction = await ai.interactions.create({
+          model: 'gemini-helium',
+          system_instruction: systemInstruction,
+          input: [
+            mediaBlock,
+            {
+              type: 'text',
+              text: 'Analise esta Nota Fiscal (NF-e / DANFE) em conformidade integral com o Decreto Estadual nº 50.585/2026 e seu Anexo Único. Extraia os dados fiscais, classifique cada item e aponte objetivamente quaisquer irregularidades ou alertas.',
+            },
+          ],
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: ANALYSIS_SCHEMA,
+          },
+          generation_config: {
+            thinking_level: 'medium',
+          },
+          store: false,
+        });
+
+        const outputText = interaction.output_text?.trim();
+        if (!outputText) {
+          res.status(502).json({
+            error: 'A IA não retornou uma análise estruturada para este documento.',
+          });
+          return;
+        }
+
+        result = normalizeAnalysisResult(extractJsonObject(outputText));
       }
 
-      const result = JSON.parse(outputText);
-      res.json({ analysis: result });
+      // Catalog matching & Datasheet verification per eligible category item
+      const resolvedItemIssues = new Set<string>();
+      const addedDatasheetIssues: string[] = [];
+      let datasheetSearchUsed = false;
+
+      for (const item of result.items) {
+        if (item.category === 'nao_permitido') continue;
+
+        const catalogHit = findAuthorizedCatalogMatch(item, authorizedModels);
+        if (catalogHit) {
+          item.issues.forEach((iss) => resolvedItemIssues.add(iss.toLowerCase()));
+          item.eligible = true;
+          item.approvedByCatalog = true;
+          item.catalogMatchId = catalogHit.id;
+          item.datasheetSpecs = catalogHit.specsSummary || item.detectedSpecs;
+          item.datasheetUrl = catalogHit.datasheetUrl || '';
+          item.issues = [];
+          result.checkedRules.push({
+            rule: 'Lista de Modelos Autorizados',
+            status: 'ok',
+            detail: `${catalogHit.manufacturer} ${catalogHit.model} consta na lista oficial de equipamentos autorizados e foi aprovado automaticamente.`,
+          });
+          continue;
+        }
+
+        if (item.manufacturer && item.model) {
+          datasheetSearchUsed = true;
+          const ds = await researchDatasheetOnline({
+            manufacturer: item.manufacturer,
+            model: item.model,
+            category: item.category,
+            tabletMinRamGb,
+          });
+          item.datasheetChecked = true;
+          item.datasheetCompliant = ds.compliant;
+          item.datasheetUrl = ds.datasheetUrl;
+          item.datasheetSpecs = ds.specsSummary;
+
+          if (ds.compliant) {
+            item.issues.forEach((iss) => resolvedItemIssues.add(iss.toLowerCase()));
+            item.eligible = true;
+            item.issues = [];
+            item.newlyApprovedForCatalog = true;
+            result.newlyAuthorizedModels.push({
+              manufacturer: ds.manufacturer || item.manufacturer,
+              model: ds.model || item.model,
+              category: item.category,
+              specsSummary: ds.specsSummary || item.detectedSpecs,
+              datasheetUrl: ds.datasheetUrl || '',
+            });
+            result.checkedRules.push({
+              rule: 'Consulta de Datasheet',
+              status: 'ok',
+              detail: `${item.manufacturer} ${item.model} atendeu ao Anexo Único no datasheet oficial e foi indicado para inclusão na lista de autorizados.`,
+            });
+          } else if (ds.sourceFound) {
+            item.eligible = false;
+            const mergedIssues = Array.from(new Set([...item.issues, ...ds.issues]));
+            item.issues = mergedIssues;
+            ds.issues.forEach((iss) =>
+              addedDatasheetIssues.push(`${item.manufacturer} ${item.model}: ${iss}`)
+            );
+            result.checkedRules.push({
+              rule: 'Consulta de Datasheet',
+              status: 'falha',
+              detail: `${item.manufacturer} ${item.model} não atendeu integralmente ao Anexo Único na ficha técnica oficial.`,
+            });
+          } else {
+            result.checkedRules.push({
+              rule: 'Consulta de Datasheet',
+              status: 'alerta',
+              detail: `Não foi possível confirmar automaticamente o datasheet de ${item.manufacturer} ${item.model}. Recomenda-se conferência pela comissão.`,
+            });
+          }
+        }
+      }
+
+      result.datasheetSearchUsed = datasheetSearchUsed;
+
+      // Determine whether every eligible equipment item on this invoice was validated
+      const eligibleCategoryItems = result.items.filter((it) => it.category !== 'nao_permitido');
+      const allEligibleValidated =
+        eligibleCategoryItems.length > 0 &&
+        eligibleCategoryItems.every((it) => it.approvedByCatalog || it.newlyApprovedForCatalog);
+
+      // Reconcile top-level issues & checkedRules while preserving real fiscal/document errors
+      const keptFiscalIssues = result.issues.filter((iss) => {
+        const low = iss.toLowerCase();
+        if (resolvedItemIssues.has(low)) return false;
+        if (allEligibleValidated && isTechnicalSpecIssue(iss)) return false;
+        if (isTaxOrExceedingQuotaIssue(iss)) return false;
+        return true;
+      });
+      const finalIssues = Array.from(new Set([...keptFiscalIssues, ...addedDatasheetIssues]));
+
+      result.checkedRules = result.checkedRules.map((r) => {
+        if (allEligibleValidated && r.status !== 'ok' && isTechnicalSpecRule(r.rule, r.detail)) {
+          return {
+            rule: r.rule,
+            status: 'ok' as const,
+            detail: 'Especificações técnicas confirmadas pela lista de equipamentos autorizados / datasheet oficial.',
+          };
+        }
+        if (r.status !== 'ok' && isTaxOrExceedingQuotaRule(r.rule, r.detail)) {
+          return {
+            rule: r.rule,
+            status: 'ok' as const,
+            detail: `Valor total com impostos inclusos considerado. Valores iguais ou superiores a R$ ${quotaAmount.toFixed(2)} quitam integralmente a cota (excedente por conta do servidor).`,
+          };
+        }
+        return r;
+      });
+
+      const hasAnyEligibleItem = result.items.some((it) => it.eligible && it.category !== 'nao_permitido');
+      const hasAnyDisqualifiedItem = result.items.some(
+        (it) => it.category !== 'nao_permitido' && !it.eligible
+      );
+      const hasAnyRuleFailure = result.checkedRules.some((r) => r.status === 'falha');
+      const eligibleWithTaxes = computeEligibleWithTaxesServer(result.items, result.totalAmount);
+
+      result.issues = finalIssues;
+      if (finalIssues.length === 0 && hasAnyEligibleItem && !hasAnyDisqualifiedItem && !hasAnyRuleFailure) {
+        if (allEligibleValidated) {
+          result.recommendedStatus = 'regular';
+          result.compliant = true;
+          const confirmationNote =
+            ' Especificações técnicas confirmadas sem pendências (lista oficial / datasheet do fabricante).';
+          if (!result.summary.includes('confirmadas sem pendências')) {
+            result.summary = `${result.summary.trim()}${confirmationNote}`;
+          }
+        } else if (eligibleWithTaxes > quotaAmount) {
+          result.recommendedStatus = 'regular';
+          result.compliant = true;
+          const quotaNote = ` Valor total com impostos inclusos (${eligibleWithTaxes.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}) supera o teto da cota de ${quotaAmount.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}; enquadramento regular com excedente por conta do servidor.`;
+          if (!result.summary.includes('enquadramento regular')) {
+            result.summary = `${result.summary.trim()}${quotaNote}`;
+          }
+        } else {
+          result.compliant = result.recommendedStatus === 'regular';
+        }
+      } else if (finalIssues.length > 0 || hasAnyDisqualifiedItem) {
+        result.compliant = false;
+        if (result.recommendedStatus === 'regular') {
+          result.recommendedStatus = 'irregular';
+        }
+      }
+
+      res.json({ analysis: result, provider: providerUsed, model: modelUsed });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Erro desconhecido na análise da IA.';
-      console.error('Gemini invoice analysis error:', message);
+      console.error('Invoice analysis error:', message);
       if (
         message.includes('free tier is not available') ||
         message.toLowerCase().includes('billing')
       ) {
         res.status(402).json({
           error:
-            'O nível gratuito da API Gemini não está disponível para este projeto. Ative o faturamento ou selecione uma chave de API com faturamento ativo no painel Settings > Secrets.',
+            'O nível gratuito da API não está disponível para este projeto. Verifique o segredo "openrouter" em Settings > Secrets.',
         });
         return;
       }
-      if (message.includes('PERMISSION_DENIED') || message.includes('API_KEY_INVALID') || message.includes('403')) {
+      if (
+        message.includes('OpenRouter (401)') ||
+        message.includes('OpenRouter (403)') ||
+        message.includes('PERMISSION_DENIED') ||
+        message.includes('API_KEY_INVALID')
+      ) {
         res.status(503).json({
-          error: 'Verifique a chave da API Gemini no painel Settings > Secrets.',
+          error: 'Verifique a validade da chave "openrouter" no painel Settings > Secrets.',
         });
         return;
       }
-      if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429')) {
+      if (message.includes('OpenRouter (404)')) {
+        res.status(404).json({
+          error: `Modelo "${OPENROUTER_MODEL}" não encontrado ou indisponível no OpenRouter.`,
+        });
+        return;
+      }
+      if (
+        message.includes('OpenRouter (429)') ||
+        message.includes('RESOURCE_EXHAUSTED') ||
+        message.includes('429')
+      ) {
         res.status(429).json({
-          error: 'Limite de requisições da IA atingido temporariamente. Tente novamente em instantes.',
+          error:
+            'Limite de requisições do modelo gratuito atingido temporariamente no OpenRouter. Tente novamente em instantes.',
         });
         return;
       }
       res.status(502).json({
         error: `Falha ao analisar o documento fiscal com IA: ${message}`,
       });
+    }
+  });
+
+  app.post('/api/research-datasheet', async (req: Request, res: Response) => {
+    const parsed = DatasheetResearchRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Informe fabricante, modelo e categoria válidos.',
+        details: parsed.error.flatten().fieldErrors,
+      });
+      return;
+    }
+
+    if (!OPENROUTER_API_KEY && !GEMINI_API_KEY) {
+      res.status(503).json({
+        error: 'Nenhuma chave de IA está configurada neste ambiente (cadastre "openrouter" em Settings > Secrets).',
+      });
+      return;
+    }
+
+    const { manufacturer, model, category, tabletMinRamGb = 6 } = parsed.data;
+    try {
+      const result = await researchDatasheetOnline({
+        manufacturer: manufacturer.trim(),
+        model: model.trim(),
+        category,
+        tabletMinRamGb,
+      });
+      res.json({ result });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Erro ao pesquisar datasheet.';
+      res.status(502).json({ error: message });
     }
   });
 
