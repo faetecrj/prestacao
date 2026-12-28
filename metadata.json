@@ -1,0 +1,6 @@
+{
+  "name": "Cota Tecnológica FAETEC",
+  "description": "Sistema de gestão e prestação de contas da Cota de Compensação de Despesas Tecnológicas (Decreto Estadual nº 50.585/2026) com login Google *.faetec.rj.gov.br, auditoria por IA, notificações via Gmail e exportação PDF/Excel.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

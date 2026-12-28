@@ -1,0 +1,477 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Helpers
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn()
+        && request.auth.token.email is string
+        && request.auth.token.email_verified == true;
+    }
+
+    function isFaetecEmailString(email) {
+      return email is string
+        && email.size() <= 200
+        && email.lower().matches('^[^@\\s]+@([a-z0-9-]+\\.)*faetec\\.rj\\.gov\\.br$');
+    }
+
+    function isFaetecUser() {
+      return isVerifiedEmail() && isFaetecEmailString(request.auth.token.email);
+    }
+
+    function isBootstrapAdmin() {
+      return isVerifiedEmail()
+        && request.auth.token.email.lower() == 'flavio.nunes@vpa.faetec.rj.gov.br';
+    }
+
+    function userDocExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function currentUserRole() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+    }
+
+    function isAdminMaster() {
+      return isBootstrapAdmin() || (
+        isFaetecUser() && userDocExists() && currentUserRole() == 'admin_master'
+      );
+    }
+
+    function isStaff() {
+      return isAdminMaster() || (
+        isFaetecUser() && userDocExists() && currentUserRole() in ['admin_master', 'analista']
+      );
+    }
+
+    function isValidRole(r) {
+      return r is string && r in ['servidor', 'analista', 'admin_master'];
+    }
+
+    function isValidSubmissionStatus(s) {
+      return s is string && s in ['pendente', 'em_analise', 'regular', 'irregular', 'recurso'];
+    }
+
+    function isValidUserSubmissionStatus(s) {
+      return s is string && s in ['nao_enviado', 'pendente', 'em_analise', 'regular', 'irregular', 'recurso'];
+    }
+
+    function isValidOptionalString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints
+    // -------------------------------------------------------------------------
+    function isValidUserData(data) {
+      return data.keys().hasAll([
+          'uid', 'email', 'displayName', 'domainUnit', 'photoURL', 'cpf', 'matricula',
+          'role', 'submissionStatus', 'loginCount', 'firstLoginAt', 'lastLoginAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'domainUnit', 'photoURL', 'cpf', 'matricula',
+          'role', 'submissionStatus', 'loginCount', 'firstLoginAt', 'lastLoginAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && isFaetecEmailString(data.email)
+        && isValidOptionalString(data.displayName, 160)
+        && isValidOptionalString(data.domainUnit, 60)
+        && isValidOptionalString(data.photoURL, 500)
+        && isValidOptionalString(data.cpf, 14)
+        && isValidOptionalString(data.matricula, 40)
+        && isValidRole(data.role)
+        && isValidUserSubmissionStatus(data.submissionStatus)
+        && data.loginCount is number && data.loginCount >= 0 && data.loginCount <= 1000000
+        && data.firstLoginAt is timestamp
+        && data.lastLoginAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSubmissionData(data) {
+      return data.keys().hasAll([
+          'id', 'protocol', 'userId', 'userEmail', 'userName', 'userCpf', 'userMatricula',
+          'domainUnit', 'status', 'invoiceNumber', 'invoiceAccessKey', 'issuerName',
+          'issuerCnpj', 'issueDate', 'buyerNameOnInvoice', 'buyerCpfOnInvoice',
+          'totalAmount', 'eligibleAmount', 'reimbursementAmount', 'refundDue',
+          'items', 'aiAnalysis', 'termAccepted', 'termAcceptedAt',
+          'manualOverride', 'overrideReason', 'overrideByEmail', 'overrideAt',
+          'notifiedAt', 'notifiedCount', 'appealDeadline', 'appealNotes',
+          'previewThumbnail', 'fileName', 'fileHash', 'monthKey', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'protocol', 'userId', 'userEmail', 'userName', 'userCpf', 'userMatricula',
+          'domainUnit', 'status', 'invoiceNumber', 'invoiceAccessKey', 'issuerName',
+          'issuerCnpj', 'issueDate', 'buyerNameOnInvoice', 'buyerCpfOnInvoice',
+          'totalAmount', 'eligibleAmount', 'reimbursementAmount', 'refundDue',
+          'items', 'aiAnalysis', 'termAccepted', 'termAcceptedAt',
+          'manualOverride', 'overrideReason', 'overrideByEmail', 'overrideAt',
+          'notifiedAt', 'notifiedCount', 'appealDeadline', 'appealNotes',
+          'previewThumbnail', 'fileName', 'fileHash', 'monthKey', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && isValidOptionalString(data.protocol, 40)
+        && isValidId(data.userId)
+        && isFaetecEmailString(data.userEmail)
+        && isValidOptionalString(data.userName, 160)
+        && isValidOptionalString(data.userCpf, 14)
+        && isValidOptionalString(data.userMatricula, 40)
+        && isValidOptionalString(data.domainUnit, 60)
+        && isValidSubmissionStatus(data.status)
+        && isValidOptionalString(data.invoiceNumber, 40)
+        && isValidOptionalString(data.invoiceAccessKey, 64)
+        && isValidOptionalString(data.issuerName, 200)
+        && isValidOptionalString(data.issuerCnpj, 24)
+        && isValidOptionalString(data.issueDate, 20)
+        && isValidOptionalString(data.buyerNameOnInvoice, 200)
+        && isValidOptionalString(data.buyerCpfOnInvoice, 24)
+        && data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 500000
+        && data.eligibleAmount is number && data.eligibleAmount >= 0 && data.eligibleAmount <= 500000
+        && data.reimbursementAmount is number && data.reimbursementAmount >= 0 && data.reimbursementAmount <= 5000
+        && data.refundDue is number && data.refundDue >= 0 && data.refundDue <= 5000
+        && data.items is list && data.items.size() <= 10
+        && (data.items.size() == 0 || data.items[0] is map)
+        && data.aiAnalysis is map
+        && data.termAccepted is bool
+        && isValidOptionalString(data.termAcceptedAt, 40)
+        && data.manualOverride is bool
+        && isValidOptionalString(data.overrideReason, 1000)
+        && isValidOptionalString(data.overrideByEmail, 200)
+        && isValidOptionalString(data.overrideAt, 40)
+        && isValidOptionalString(data.notifiedAt, 40)
+        && data.notifiedCount is number && data.notifiedCount >= 0 && data.notifiedCount <= 1000
+        && isValidOptionalString(data.appealDeadline, 40)
+        && isValidOptionalString(data.appealNotes, 1500)
+        && isValidOptionalString(data.previewThumbnail, 350000)
+        && isValidOptionalString(data.fileName, 160)
+        && isValidOptionalString(data.fileHash, 80)
+        && isValidOptionalString(data.monthKey, 10)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInvoiceRegistryData(data) {
+      return data.keys().hasAll(['keyId', 'submissionId', 'ownerId', 'invoiceNumber', 'createdAt'])
+        && data.keys().hasOnly(['keyId', 'submissionId', 'ownerId', 'invoiceNumber', 'createdAt'])
+        && isValidId(data.keyId)
+        && isValidId(data.submissionId)
+        && isValidId(data.ownerId)
+        && isValidOptionalString(data.invoiceNumber, 40)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuditLogData(data) {
+      return data.keys().hasAll([
+          'id', 'actorId', 'actorEmail', 'actorRole', 'actionType',
+          'targetType', 'targetId', 'targetLabel', 'previousState',
+          'newState', 'justification', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'actorId', 'actorEmail', 'actorRole', 'actionType',
+          'targetType', 'targetId', 'targetLabel', 'previousState',
+          'newState', 'justification', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.actorId)
+        && isFaetecEmailString(data.actorEmail)
+        && isValidRole(data.actorRole)
+        && isValidOptionalString(data.actionType, 60)
+        && isValidOptionalString(data.targetType, 40)
+        && isValidOptionalString(data.targetId, 128)
+        && isValidOptionalString(data.targetLabel, 200)
+        && isValidOptionalString(data.previousState, 300)
+        && isValidOptionalString(data.newState, 300)
+        && isValidOptionalString(data.justification, 1000)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidNotificationData(data) {
+      return data.keys().hasAll([
+          'id', 'recipientId', 'recipientEmail', 'recipientName', 'submissionId',
+          'type', 'subject', 'bodySummary', 'channel', 'sentByUid',
+          'sentByEmail', 'deliveryStatus', 'readByUser', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'recipientId', 'recipientEmail', 'recipientName', 'submissionId',
+          'type', 'subject', 'bodySummary', 'channel', 'sentByUid',
+          'sentByEmail', 'deliveryStatus', 'readByUser', 'createdAt'
+        ])
+        && isValidId(data.id)
+        && isValidId(data.recipientId)
+        && isFaetecEmailString(data.recipientEmail)
+        && isValidOptionalString(data.recipientName, 160)
+        && isValidOptionalString(data.submissionId, 128)
+        && data.type in ['irregularidade', 'pendencia', 'regularizacao', 'recurso', 'lembrete']
+        && isValidOptionalString(data.subject, 220)
+        && isValidOptionalString(data.bodySummary, 2500)
+        && data.channel in ['gmail', 'in_app']
+        && isValidId(data.sentByUid)
+        && isFaetecEmailString(data.sentByEmail)
+        && data.deliveryStatus in ['enviado', 'registrado', 'falhou']
+        && data.readByUser is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAccessLogData(data) {
+      return data.keys().hasAll(['id', 'userId', 'email', 'displayName', 'domainUnit', 'role', 'accessedAt'])
+        && data.keys().hasOnly(['id', 'userId', 'email', 'displayName', 'domainUnit', 'role', 'accessedAt'])
+        && isValidId(data.id)
+        && isValidId(data.userId)
+        && isFaetecEmailString(data.email)
+        && isValidOptionalString(data.displayName, 160)
+        && isValidOptionalString(data.domainUnit, 60)
+        && isValidRole(data.role)
+        && data.accessedAt is timestamp;
+    }
+
+    function isValidSettingsData(data) {
+      return data.keys().hasAll([
+          'quotaAmount', 'eligibleStartDate', 'submissionStartDate',
+          'submissionDeadlineDays', 'appealDays', 'tabletMinRamGb',
+          'emailTemplateIrregular', 'emailTemplatePending', 'updatedByEmail', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'quotaAmount', 'eligibleStartDate', 'submissionStartDate',
+          'submissionDeadlineDays', 'appealDays', 'tabletMinRamGb',
+          'emailTemplateIrregular', 'emailTemplatePending', 'updatedByEmail', 'updatedAt'
+        ])
+        && data.quotaAmount is number && data.quotaAmount > 0 && data.quotaAmount <= 100000
+        && isValidOptionalString(data.eligibleStartDate, 20)
+        && isValidOptionalString(data.submissionStartDate, 20)
+        && data.submissionDeadlineDays is number && data.submissionDeadlineDays >= 1 && data.submissionDeadlineDays <= 730
+        && data.appealDays is number && data.appealDays >= 1 && data.appealDays <= 180
+        && data.tabletMinRamGb is number && data.tabletMinRamGb >= 4 && data.tabletMinRamGb <= 64
+        && isValidOptionalString(data.emailTemplateIrregular, 2000)
+        && isValidOptionalString(data.emailTemplatePending, 2000)
+        && isFaetecEmailString(data.updatedByEmail)
+        && data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // /users/{userId}
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isFaetecUser() && isValidId(userId) && (request.auth.uid == userId || isStaff());
+      allow list: if isStaff();
+
+      allow create: if isFaetecUser()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserData(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().email.lower() == request.auth.token.email.lower()
+        && incoming().firstLoginAt == request.time
+        && incoming().lastLoginAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().submissionStatus == 'nao_enviado'
+        && (
+          (isBootstrapAdmin() && incoming().role == 'admin_master')
+          || (!isBootstrapAdmin() && incoming().role == 'servidor')
+        );
+
+      allow update: if isFaetecUser()
+        && isValidId(userId)
+        && isValidUserData(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().firstLoginAt == existing().firstLoginAt
+        && incoming().updatedAt == request.time
+        && (
+          // Self login/profile update (cannot change role!)
+          (request.auth.uid == userId
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'photoURL', 'cpf', 'matricula', 'loginCount', 'lastLoginAt', 'updatedAt', 'submissionStatus'
+            ])
+            && (
+              incoming().submissionStatus == existing().submissionStatus
+              || incoming().submissionStatus in ['pendente', 'em_analise', 'irregular', 'recurso']
+              || (existing().submissionStatus == 'nao_enviado' && incoming().submissionStatus == 'regular')
+            )
+          )
+          // Admin Master role management (cannot demote permanent bootstrap admin!)
+          || (isAdminMaster()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'updatedAt'])
+            && (existing().email.lower() != 'flavio.nunes@vpa.faetec.rj.gov.br' || incoming().role == 'admin_master')
+          )
+          // Staff syncing submissionStatus after review/override
+          || (isStaff()
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly(['submissionStatus', 'updatedAt'])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /submissions/{submissionId}
+    // -------------------------------------------------------------------------
+    match /submissions/{submissionId} {
+      allow get: if isFaetecUser() && isValidId(submissionId) && (
+        existing().userId == request.auth.uid || isStaff()
+      );
+      allow list: if isFaetecUser() && (
+        isStaff() || existing().userId == request.auth.uid
+      );
+
+      allow create: if isFaetecUser()
+        && isValidId(submissionId)
+        && isValidSubmissionData(incoming())
+        && incoming().id == submissionId
+        && incoming().userId == request.auth.uid
+        && incoming().userEmail.lower() == request.auth.token.email.lower()
+        && incoming().termAccepted == true
+        && incoming().manualOverride == false
+        && incoming().overrideReason == ''
+        && incoming().overrideByEmail == ''
+        && incoming().overrideAt == ''
+        && incoming().status in ['pendente', 'em_analise', 'irregular', 'regular']
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isFaetecUser()
+        && isValidId(submissionId)
+        && isValidSubmissionData(incoming())
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().userEmail == existing().userEmail
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Staff review: notify, classify regular with justification, request correction
+          (isStaff()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'manualOverride', 'overrideReason', 'overrideByEmail', 'overrideAt',
+              'notifiedAt', 'notifiedCount', 'appealDeadline', 'updatedAt', 'reimbursementAmount', 'refundDue'
+            ])
+          )
+          // Owner appeal / complementary document submission (only when irregular or recurso)
+          || (existing().userId == request.auth.uid
+            && existing().status in ['irregular', 'recurso', 'pendente']
+            && incoming().manualOverride == existing().manualOverride
+            && incoming().overrideReason == existing().overrideReason
+            && incoming().overrideByEmail == existing().overrideByEmail
+            && incoming().status in ['recurso', 'em_analise', 'irregular']
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'appealNotes', 'invoiceNumber', 'invoiceAccessKey', 'issuerName', 'issuerCnpj',
+              'issueDate', 'buyerNameOnInvoice', 'buyerCpfOnInvoice', 'totalAmount', 'eligibleAmount',
+              'reimbursementAmount', 'refundDue', 'items', 'aiAnalysis', 'previewThumbnail',
+              'fileName', 'fileHash', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /invoice_registry/{keyId}  (anti-duplicity, no PII)
+    // -------------------------------------------------------------------------
+    match /invoice_registry/{keyId} {
+      allow get: if isFaetecUser() && isValidId(keyId);
+      allow list: if isStaff();
+      allow create: if isFaetecUser()
+        && isValidId(keyId)
+        && isValidInvoiceRegistryData(incoming())
+        && incoming().keyId == keyId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdminMaster() && isValidId(keyId);
+    }
+
+    // -------------------------------------------------------------------------
+    // /audit_logs/{logId}  (append-only immutable trail)
+    // -------------------------------------------------------------------------
+    match /audit_logs/{logId} {
+      allow get: if isStaff() && isValidId(logId);
+      allow list: if isStaff();
+      allow create: if isFaetecUser()
+        && isValidId(logId)
+        && isValidAuditLogData(incoming())
+        && incoming().id == logId
+        && incoming().actorId == request.auth.uid
+        && incoming().actorEmail.lower() == request.auth.token.email.lower()
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /notifications/{notificationId}
+    // -------------------------------------------------------------------------
+    match /notifications/{notificationId} {
+      allow get: if isFaetecUser() && isValidId(notificationId) && (
+        existing().recipientId == request.auth.uid || isStaff()
+      );
+      allow list: if isFaetecUser() && (
+        isStaff() || existing().recipientId == request.auth.uid
+      );
+      allow create: if isFaetecUser()
+        && isValidId(notificationId)
+        && isValidNotificationData(incoming())
+        && incoming().id == notificationId
+        && incoming().sentByUid == request.auth.uid
+        && incoming().sentByEmail.lower() == request.auth.token.email.lower()
+        && incoming().createdAt == request.time
+        && (isStaff() || incoming().recipientId == request.auth.uid);
+      allow update: if isFaetecUser()
+        && isValidId(notificationId)
+        && isValidNotificationData(incoming())
+        && existing().recipientId == request.auth.uid
+        && incoming().diff(existing()).affectedKeys().hasOnly(['readByUser']);
+      allow delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /access_logs/{logId}  (append-only login report)
+    // -------------------------------------------------------------------------
+    match /access_logs/{logId} {
+      allow get: if isStaff() && isValidId(logId);
+      allow list: if isStaff();
+      allow create: if isFaetecUser()
+        && isValidId(logId)
+        && isValidAccessLogData(incoming())
+        && incoming().id == logId
+        && incoming().userId == request.auth.uid
+        && incoming().email.lower() == request.auth.token.email.lower()
+        && incoming().accessedAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /settings/{settingId}
+    // -------------------------------------------------------------------------
+    match /settings/{settingId} {
+      allow get: if isFaetecUser() && isValidId(settingId);
+      allow list: if isFaetecUser();
+      allow create, update: if isAdminMaster()
+        && isValidId(settingId)
+        && isValidSettingsData(incoming())
+        && incoming().updatedByEmail.lower() == request.auth.token.email.lower()
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+  }
+}

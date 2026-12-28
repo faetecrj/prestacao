@@ -1,0 +1,189 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Servidor do domínio *.faetec.rj.gov.br auto-cadastrado via autenticação Google.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 200, "pattern": "^[^@\\s]+@([a-zA-Z0-9-]+\\.)*faetec\\.rj\\.gov\\.br$" },
+        "displayName": { "type": "string", "maxLength": 160 },
+        "domainUnit": { "type": "string", "maxLength": 60 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "cpf": { "type": "string", "maxLength": 14 },
+        "matricula": { "type": "string", "maxLength": 40 },
+        "role": { "type": "string", "enum": ["servidor", "analista", "admin_master"] },
+        "submissionStatus": { "type": "string", "enum": ["nao_enviado", "pendente", "em_analise", "regular", "irregular", "recurso"] },
+        "loginCount": { "type": "number" },
+        "firstLoginAt": { "type": "string", "format": "date-time" },
+        "lastLoginAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "domainUnit", "role", "submissionStatus", "loginCount", "firstLoginAt", "lastLoginAt", "updatedAt"]
+    },
+    "Submission": {
+      "title": "Submission",
+      "description": "Prestação de contas individual da Cota Tecnológica (Decreto Estadual nº 50.585/2026).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "protocol": { "type": "string", "maxLength": 40 },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userEmail": { "type": "string", "maxLength": 200 },
+        "userName": { "type": "string", "maxLength": 160 },
+        "userCpf": { "type": "string", "maxLength": 14 },
+        "userMatricula": { "type": "string", "maxLength": 40 },
+        "domainUnit": { "type": "string", "maxLength": 60 },
+        "status": { "type": "string", "enum": ["pendente", "em_analise", "regular", "irregular", "recurso"] },
+        "invoiceNumber": { "type": "string", "maxLength": 40 },
+        "invoiceAccessKey": { "type": "string", "maxLength": 64 },
+        "issuerName": { "type": "string", "maxLength": 200 },
+        "issuerCnpj": { "type": "string", "maxLength": 24 },
+        "issueDate": { "type": "string", "maxLength": 20 },
+        "buyerNameOnInvoice": { "type": "string", "maxLength": 200 },
+        "buyerCpfOnInvoice": { "type": "string", "maxLength": 24 },
+        "totalAmount": { "type": "number" },
+        "eligibleAmount": { "type": "number" },
+        "reimbursementAmount": { "type": "number" },
+        "refundDue": { "type": "number" },
+        "items": { "type": "array" },
+        "aiAnalysis": { "type": "object" },
+        "termAccepted": { "type": "boolean" },
+        "termAcceptedAt": { "type": "string", "maxLength": 40 },
+        "manualOverride": { "type": "boolean" },
+        "overrideReason": { "type": "string", "maxLength": 1000 },
+        "overrideByEmail": { "type": "string", "maxLength": 200 },
+        "overrideAt": { "type": "string", "maxLength": 40 },
+        "notifiedAt": { "type": "string", "maxLength": 40 },
+        "notifiedCount": { "type": "number" },
+        "appealDeadline": { "type": "string", "maxLength": 40 },
+        "appealNotes": { "type": "string", "maxLength": 1500 },
+        "previewThumbnail": { "type": "string", "maxLength": 350000 },
+        "fileName": { "type": "string", "maxLength": 160 },
+        "fileHash": { "type": "string", "maxLength": 80 },
+        "monthKey": { "type": "string", "maxLength": 10 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "protocol", "userId", "userEmail", "userName", "domainUnit", "status", "invoiceNumber", "invoiceAccessKey", "issuerName", "issueDate", "totalAmount", "reimbursementAmount", "refundDue", "items", "aiAnalysis", "termAccepted", "termAcceptedAt", "manualOverride", "notifiedCount", "monthKey", "createdAt", "updatedAt"]
+    },
+    "InvoiceRegistry": {
+      "title": "InvoiceRegistry",
+      "description": "Índice anti-duplicidade de NF-e (Art. 6º § 6º) sem exposição de dados pessoais.",
+      "type": "object",
+      "properties": {
+        "keyId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "submissionId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "invoiceNumber": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["keyId", "submissionId", "ownerId", "invoiceNumber", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Registro imutável de auditoria para todas as alterações administrativas e envios.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorId": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 200 },
+        "actorRole": { "type": "string", "enum": ["servidor", "analista", "admin_master"] },
+        "actionType": { "type": "string", "maxLength": 60 },
+        "targetType": { "type": "string", "maxLength": 40 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "targetLabel": { "type": "string", "maxLength": 200 },
+        "previousState": { "type": "string", "maxLength": 300 },
+        "newState": { "type": "string", "maxLength": 300 },
+        "justification": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorId", "actorEmail", "actorRole", "actionType", "targetType", "targetId", "targetLabel", "previousState", "newState", "justification", "createdAt"]
+    },
+    "NotificationRecord": {
+      "title": "NotificationRecord",
+      "description": "Histórico de notificações enviadas via Gmail API e alertas internos do sistema.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientId": { "type": "string", "maxLength": 128 },
+        "recipientEmail": { "type": "string", "maxLength": 200 },
+        "recipientName": { "type": "string", "maxLength": 160 },
+        "submissionId": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "enum": ["irregularidade", "pendencia", "regularizacao", "recurso", "lembrete"] },
+        "subject": { "type": "string", "maxLength": 220 },
+        "bodySummary": { "type": "string", "maxLength": 2500 },
+        "channel": { "type": "string", "enum": ["gmail", "in_app"] },
+        "sentByUid": { "type": "string", "maxLength": 128 },
+        "sentByEmail": { "type": "string", "maxLength": 200 },
+        "deliveryStatus": { "type": "string", "enum": ["enviado", "registrado", "falhou"] },
+        "readByUser": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "recipientId", "recipientEmail", "recipientName", "submissionId", "type", "subject", "bodySummary", "channel", "sentByUid", "sentByEmail", "deliveryStatus", "readByUser", "createdAt"]
+    },
+    "AccessLog": {
+      "title": "AccessLog",
+      "description": "Registro de logins para relatórios de acesso por unidade e servidor.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 200 },
+        "displayName": { "type": "string", "maxLength": 160 },
+        "domainUnit": { "type": "string", "maxLength": 60 },
+        "role": { "type": "string", "enum": ["servidor", "analista", "admin_master"] },
+        "accessedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "email", "displayName", "domainUnit", "role", "accessedAt"]
+    },
+    "DecreeSettings": {
+      "title": "DecreeSettings",
+      "description": "Parâmetros operacionais do Decreto Estadual nº 50.585/2026.",
+      "type": "object",
+      "properties": {
+        "quotaAmount": { "type": "number" },
+        "eligibleStartDate": { "type": "string", "maxLength": 20 },
+        "submissionStartDate": { "type": "string", "maxLength": 20 },
+        "submissionDeadlineDays": { "type": "number" },
+        "appealDays": { "type": "number" },
+        "tabletMinRamGb": { "type": "number" },
+        "emailTemplateIrregular": { "type": "string", "maxLength": 2000 },
+        "emailTemplatePending": { "type": "string", "maxLength": 2000 },
+        "updatedByEmail": { "type": "string", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["quotaAmount", "eligibleStartDate", "submissionStartDate", "submissionDeadlineDays", "appealDays", "tabletMinRamGb", "emailTemplateIrregular", "emailTemplatePending", "updatedByEmail", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Perfis de servidores *.faetec.rj.gov.br e níveis de acesso RBAC."
+    },
+    "/submissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/Submission" },
+      "description": "Prestações de contas enviadas com parecer da IA e justificativas."
+    },
+    "/invoice_registry/{keyId}": {
+      "schema": { "$ref": "#/entities/InvoiceRegistry" },
+      "description": "Chaves de NF-e registradas para impedir duplicidade (Art. 6º § 6º)."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Histórico imutável de todas as alterações feitas no sistema."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/NotificationRecord" },
+      "description": "Alertas internos e registros de e-mails enviados via Gmail."
+    },
+    "/access_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AccessLog" },
+      "description": "Relatório de acessos ao sistema."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/DecreeSettings" },
+      "description": "Configurações oficiais do Decreto Estadual nº 50.585/2026."
+    }
+  }
+}

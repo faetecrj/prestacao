@@ -1,0 +1,535 @@
+import { useState, useMemo } from 'react';
+import {
+  Mail,
+  CheckCircle2,
+  XCircle,
+  Search,
+  Eye,
+  X,
+  Download,
+  FileSpreadsheet,
+  AlertTriangle,
+  ShieldCheck,
+} from 'lucide-react';
+import {
+  CATEGORY_LABELS,
+  STATUS_LABELS,
+  formatBRL,
+  formatDateBR,
+  formatDateTimeBR,
+  type DecreeSettings,
+  type Submission,
+  type SubmissionStatus,
+  type UserProfile,
+} from '../types';
+import { regularizeSubmissionWithJustification } from '../lib/firestoreService';
+
+interface Props {
+  mode: 'irregulares' | 'todos';
+  actor: UserProfile;
+  submissions: Submission[];
+  settings: DecreeSettings;
+  onRequestEmailNotify: (submission: Submission) => void;
+  onExportPdf: () => void;
+  onExportExcel: () => void;
+  onNotifyToast: (msg: string, tone?: 'success' | 'error' | 'info') => void;
+}
+
+export function SubmissionsReviewView({
+  mode,
+  actor,
+  submissions,
+  settings,
+  onRequestEmailNotify,
+  onExportPdf,
+  onExportExcel,
+  onNotifyToast,
+}: Props) {
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<string>(
+    mode === 'irregulares' ? 'irregular_group' : 'all'
+  );
+  const [selectedSub, setSelectedSub] = useState<Submission | null>(null);
+  const [overrideTarget, setOverrideTarget] = useState<Submission | null>(null);
+  const [overrideReason, setOverrideReason] = useState('');
+  const [savingOverride, setSavingOverride] = useState(false);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return submissions.filter((s) => {
+      if (mode === 'irregulares') {
+        if (s.status !== 'irregular' && s.status !== 'recurso') return false;
+      } else if (statusFilter !== 'all') {
+        if (statusFilter === 'irregular_group') {
+          if (s.status !== 'irregular' && s.status !== 'recurso') return false;
+        } else if (s.status !== statusFilter) {
+          return false;
+        }
+      }
+      if (!q) return true;
+      return (
+        s.userName.toLowerCase().includes(q) ||
+        s.userEmail.toLowerCase().includes(q) ||
+        s.protocol.toLowerCase().includes(q) ||
+        s.invoiceNumber.toLowerCase().includes(q) ||
+        s.domainUnit.toLowerCase().includes(q)
+      );
+    });
+  }, [submissions, mode, statusFilter, search]);
+
+  const handleConfirmOverride = async () => {
+    if (!overrideTarget) return;
+    if (overrideReason.trim().length < 15) {
+      onNotifyToast('Informe uma justificativa com pelo menos 15 caracteres.', 'error');
+      return;
+    }
+    setSavingOverride(true);
+    try {
+      await regularizeSubmissionWithJustification(
+        actor,
+        overrideTarget,
+        overrideReason.trim(),
+        settings.quotaAmount
+      );
+      onNotifyToast(
+        `Prestação ${overrideTarget.protocol} classificada como Regular com justificativa registrada.`,
+        'success'
+      );
+      setOverrideTarget(null);
+      setOverrideReason('');
+      setSelectedSub(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao regularizar prestação.';
+      onNotifyToast(msg, 'error');
+    } finally {
+      setSavingOverride(false);
+    }
+  };
+
+  const statusTextClass = (st: SubmissionStatus) => {
+    switch (st) {
+      case 'regular':
+        return 'text-green-700';
+      case 'irregular':
+        return 'text-red-700';
+      case 'recurso':
+        return 'text-blue-700';
+      default:
+        return 'text-amber-700';
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Header & Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-xl font-bold text-slate-900">
+            {mode === 'irregulares'
+              ? 'Prestações com irregularidades'
+              : 'Todos os processos de prestação'}
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            {filtered.length} registro(s) encontrado(s) · Notificações via Gmail exigem confirmação antes do disparo.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={onExportExcel}
+            className="inline-flex items-center gap-2 px-3.5 py-2 bg-white border border-slate-300 text-slate-700 text-xs font-semibold rounded-lg hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+          >
+            <FileSpreadsheet className="w-4 h-4 text-green-700" />
+            <span>Excel</span>
+          </button>
+          <button
+            type="button"
+            onClick={onExportPdf}
+            className="inline-flex items-center gap-2 px-3.5 py-2 bg-faetec-700 text-white text-xs font-semibold rounded-lg hover:bg-faetec-800 cursor-pointer whitespace-nowrap"
+          >
+            <Download className="w-4 h-4" />
+            <span>PDF</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Filter Bar */}
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="relative flex-1 min-w-[240px] max-w-md">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Buscar por nome, e-mail, protocolo, unidade ou NF-e..."
+            className="w-full h-10 pl-9 pr-3 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:border-faetec-700"
+          />
+        </div>
+
+        {mode === 'todos' && (
+          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto">
+            {[
+              { id: 'all', label: 'Todos' },
+              { id: 'irregular_group', label: 'Irregulares' },
+              { id: 'em_analise', label: 'Em análise' },
+              { id: 'regular', label: 'Regulares' },
+              { id: 'recurso', label: 'Em recurso' },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setStatusFilter(tab.id)}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                  statusFilter === tab.id
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Table / List */}
+      <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        {filtered.length === 0 ? (
+          <div className="p-12 text-center">
+            <p className="text-sm font-semibold text-slate-700">
+              {mode === 'irregulares'
+                ? 'Nenhuma prestação irregular pendente de ação.'
+                : 'Nenhum processo corresponde ao filtro atual.'}
+            </p>
+            <p className="text-xs text-slate-500 mt-1">
+              Assim que servidores enviarem NF-e pelo portal, os registros serão listados aqui em tempo real.
+            </p>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-600">
+                <tr>
+                  <th className="text-left px-4 py-3 font-semibold">Protocolo</th>
+                  <th className="text-left px-4 py-3 font-semibold">Servidor / Unidade</th>
+                  <th className="text-left px-4 py-3 font-semibold">NF-e</th>
+                  <th className="text-right px-4 py-3 font-semibold">Valor NF-e</th>
+                  <th className="text-left px-4 py-3 font-semibold">Situação</th>
+                  <th className="text-left px-4 py-3 font-semibold">Principal apontamento</th>
+                  <th className="text-right px-4 py-3 font-semibold">Ações</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filtered.map((sub) => (
+                  <tr key={sub.id} className="hover:bg-slate-50/70">
+                    <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-900 whitespace-nowrap">
+                      {sub.protocol}
+                    </td>
+                    <td className="px-4 py-3 min-w-[200px]">
+                      <p className="font-semibold text-slate-900 leading-tight">{sub.userName}</p>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        {sub.userEmail} · {sub.domainUnit}
+                      </p>
+                    </td>
+                    <td className="px-4 py-3 font-mono text-xs text-slate-700 whitespace-nowrap">
+                      {sub.invoiceNumber}
+                      <span className="block text-slate-400">{formatDateBR(sub.issueDate)}</span>
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-900 whitespace-nowrap">
+                      {formatBRL(sub.totalAmount)}
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      <span className={`text-xs font-semibold ${statusTextClass(sub.status)}`}>
+                        {STATUS_LABELS[sub.status]}
+                      </span>
+                      {sub.notifiedCount > 0 && (
+                        <span className="block text-[11px] text-slate-500">
+                          Avisado {sub.notifiedCount}×
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-xs text-slate-600 max-w-xs truncate">
+                      {sub.manualOverride
+                        ? `Regularizado: ${sub.overrideReason}`
+                        : sub.aiAnalysis.issues[0] || sub.aiAnalysis.summary}
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap text-right">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedSub(sub)}
+                          title="Ver detalhes e parecer IA"
+                          className="p-2 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-100 cursor-pointer"
+                        >
+                          <Eye className="w-4 h-4" />
+                        </button>
+                        {(sub.status === 'irregular' || sub.status === 'recurso' || sub.status === 'em_analise') && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => onRequestEmailNotify(sub)}
+                              title="Avisar usuário por e-mail (Gmail)"
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-red-600 text-white text-xs font-semibold hover:bg-red-700 cursor-pointer whitespace-nowrap"
+                            >
+                              <Mail className="w-3.5 h-3.5" />
+                              <span>Avisar</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setOverrideTarget(sub);
+                                setOverrideReason('');
+                              }}
+                              title="Classificar como Regular com justificativa"
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-green-700 text-white text-xs font-semibold hover:bg-green-800 cursor-pointer whitespace-nowrap"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>Regularizar</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Details Modal */}
+      {selectedSub && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/45"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  {selectedSub.protocol} · {selectedSub.userName}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  {selectedSub.userEmail} · Unidade {selectedSub.domainUnit} · Enviado em{' '}
+                  {formatDateTimeBR(selectedSub.createdAt)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedSub(null)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-5 text-sm">
+              <div className="grid sm:grid-cols-4 gap-4 pb-4 border-b border-slate-200 text-xs">
+                <div>
+                  <span className="text-slate-500 block">Situação</span>
+                  <span className={`font-bold text-sm ${statusTextClass(selectedSub.status)}`}>
+                    {STATUS_LABELS[selectedSub.status]}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Valor NF-e</span>
+                  <span className="font-mono font-bold text-sm tabular-nums">
+                    {formatBRL(selectedSub.totalAmount)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Atestado</span>
+                  <span className="font-mono font-bold text-sm tabular-nums">
+                    {formatBRL(selectedSub.reimbursementAmount)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">A restituir</span>
+                  <span className="font-mono font-bold text-sm tabular-nums text-red-700">
+                    {formatBRL(selectedSub.refundDue)}
+                  </span>
+                </div>
+              </div>
+
+              {selectedSub.manualOverride && (
+                <div className="p-3.5 rounded-lg bg-green-50 border border-green-200 text-green-900 text-xs flex items-start gap-2.5">
+                  <ShieldCheck className="w-4 h-4 shrink-0 text-green-600 mt-0.5" />
+                  <div>
+                    <p className="font-semibold">
+                      Override manual por {selectedSub.overrideByEmail} ({formatDateTimeBR(selectedSub.overrideAt)})
+                    </p>
+                    <p className="mt-0.5">{selectedSub.overrideReason}</p>
+                  </div>
+                </div>
+              )}
+
+              {selectedSub.appealNotes && (
+                <div className="p-3.5 rounded-lg bg-blue-50 border border-blue-200 text-blue-900 text-xs">
+                  <p className="font-semibold mb-1">Justificativa / Recurso do Servidor (Art. 7º § 1º)</p>
+                  <p className="whitespace-pre-line">{selectedSub.appealNotes}</p>
+                </div>
+              )}
+
+              <div>
+                <h4 className="text-xs font-bold text-slate-800 mb-1">Parecer técnico da IA</h4>
+                <p className="text-xs text-slate-600 leading-relaxed">{selectedSub.aiAnalysis.summary}</p>
+              </div>
+
+              {selectedSub.aiAnalysis.issues.length > 0 && (
+                <div className="space-y-1.5">
+                  <h4 className="text-xs font-bold text-red-800">Erros encontrados</h4>
+                  {selectedSub.aiAnalysis.issues.map((err, i) => (
+                    <div
+                      key={i}
+                      className="flex items-start gap-2 text-xs text-red-800 bg-red-50 border border-red-100 rounded-lg px-3 py-2"
+                    >
+                      <XCircle className="w-4 h-4 shrink-0 text-red-600 mt-0.5" />
+                      <span>{err}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <h4 className="text-xs font-bold text-slate-800">Itens da NF-e ({selectedSub.items.length})</h4>
+                <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
+                  {selectedSub.items.map((it, i) => (
+                    <div key={i} className="px-3.5 py-2.5 text-xs flex items-start justify-between gap-3">
+                      <div>
+                        <p className="font-semibold text-slate-900">
+                          {it.brandModel || it.description} · {CATEGORY_LABELS[it.category]}
+                        </p>
+                        <p className="text-slate-500 mt-0.5">{it.detectedSpecs || 'Sem especificações extras'}</p>
+                      </div>
+                      <span className="font-mono tabular-nums font-semibold shrink-0">
+                        {formatBRL(it.totalPrice)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {selectedSub.previewThumbnail && (
+                <div>
+                  <h4 className="text-xs font-bold text-slate-800 mb-1.5">Prévia da NF-e</h4>
+                  <img
+                    src={selectedSub.previewThumbnail}
+                    alt="Nota fiscal"
+                    className="max-h-72 rounded-lg border border-slate-200 object-contain bg-slate-50"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex flex-wrap justify-end gap-2.5">
+              {selectedSub.status !== 'regular' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onRequestEmailNotify(selectedSub)}
+                    className="inline-flex items-center gap-2 px-4 py-2 bg-red-600 text-white text-xs font-semibold rounded-lg hover:bg-red-700 cursor-pointer"
+                  >
+                    <Mail className="w-4 h-4" />
+                    <span>Avisar usuário (Gmail)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOverrideTarget(selectedSub);
+                      setOverrideReason('');
+                    }}
+                    className="inline-flex items-center gap-2 px-4 py-2 bg-green-700 text-white text-xs font-semibold rounded-lg hover:bg-green-800 cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    <span>Classificar como Regular</span>
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => setSelectedSub(null)}
+                className="px-4 py-2 border border-slate-300 bg-white text-slate-700 text-xs font-medium rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                Fechar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Override Justification Modal */}
+      {overrideTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-lg overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900">
+                Classificar como Regular
+              </h3>
+              <button
+                type="button"
+                onClick={() => setOverrideTarget(null)}
+                className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4 text-sm">
+              <div className="flex items-start gap-2.5 p-3.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 mt-0.5" />
+                <span>
+                  Esta alteração substitui o parecer anterior do protocolo{' '}
+                  <strong className="font-mono">{overrideTarget.protocol}</strong> ({overrideTarget.userName}) e ficará registrada de forma imutável no histórico de auditoria.
+                </span>
+              </div>
+
+              <div>
+                <label htmlFor="override-reason" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Justificativa técnica obrigatória (mín. 15 caracteres)
+                </label>
+                <textarea
+                  id="override-reason"
+                  rows={4}
+                  maxLength={950}
+                  value={overrideReason}
+                  onChange={(e) => setOverrideReason(e.target.value)}
+                  placeholder="Ex.: Especificação confirmada por ficha técnica oficial do fabricante anexada no recurso (RAM física 8 GB e SSD 512 GB)."
+                  className="w-full px-3 py-2.5 rounded-lg border border-slate-300 text-sm text-slate-900 focus:outline-none focus:border-faetec-700"
+                />
+                <p className="text-xs text-slate-400 mt-1 text-right font-mono">
+                  {overrideReason.length}/950
+                </p>
+              </div>
+            </div>
+
+            <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setOverrideTarget(null)}
+                disabled={savingOverride}
+                className="px-4 py-2 border border-slate-300 bg-white text-slate-700 text-xs font-medium rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={savingOverride || overrideReason.trim().length < 15}
+                onClick={() => void handleConfirmOverride()}
+                className="px-4 py-2 bg-green-700 text-white text-xs font-semibold rounded-lg hover:bg-green-800 disabled:opacity-50 cursor-pointer"
+              >
+                {savingOverride ? 'Salvando...' : 'Confirmar Regularização'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
