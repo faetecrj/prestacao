@@ -20,6 +20,7 @@ import {
   formatBRL,
   formatDateBR,
   formatDateTimeBR,
+  safeExternalUrl,
   type DecreeSettings,
   type Submission,
   type SubmissionStatus,
@@ -37,8 +38,8 @@ interface Props {
   submissions: Submission[];
   settings: DecreeSettings;
   onRequestEmailNotify: (submission: Submission) => void;
-  onExportPdf: () => void;
-  onExportExcel: () => void;
+  onExportPdf: (filteredSubmissions?: Submission[]) => void;
+  onExportExcel: (filteredSubmissions?: Submission[]) => void;
   onNotifyToast: (msg: string, tone?: 'success' | 'error' | 'info') => void;
 }
 
@@ -171,7 +172,7 @@ export function SubmissionsReviewView({
         <div className="flex items-center gap-2.5">
           <button
             type="button"
-            onClick={onExportExcel}
+            onClick={() => onExportExcel(mode === 'todos' ? filtered : undefined)}
             className="inline-flex items-center gap-2 px-3.5 py-2 bg-white border border-slate-300 text-slate-700 text-xs font-semibold rounded-lg hover:bg-slate-50 cursor-pointer whitespace-nowrap"
           >
             <FileSpreadsheet className="w-4 h-4 text-green-700" />
@@ -179,7 +180,7 @@ export function SubmissionsReviewView({
           </button>
           <button
             type="button"
-            onClick={onExportPdf}
+            onClick={() => onExportPdf(mode === 'todos' ? filtered : undefined)}
             className="inline-flex items-center gap-2 px-3.5 py-2 bg-faetec-700 text-white text-xs font-semibold rounded-lg hover:bg-faetec-800 cursor-pointer whitespace-nowrap"
           >
             <Download className="w-4 h-4" />
@@ -426,9 +427,9 @@ export function SubmissionsReviewView({
                   {selectedSub.manufacturerInfo && (
                     <p className="whitespace-pre-line text-slate-700">{selectedSub.manufacturerInfo}</p>
                   )}
-                  {selectedSub.manufacturerDatasheetUrl && (
+                  {safeExternalUrl(selectedSub.manufacturerDatasheetUrl) && (
                     <a
-                      href={selectedSub.manufacturerDatasheetUrl}
+                      href={safeExternalUrl(selectedSub.manufacturerDatasheetUrl)!}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-medium"
@@ -447,9 +448,9 @@ export function SubmissionsReviewView({
                       <FolderOpen className="w-4 h-4 text-faetec-700" />
                       <span>Google Drive · prestacao de contas/{(selectedSub.userCpf || '').replace(/\D/g, '') || 'sem_cpf'}</span>
                     </span>
-                    {selectedSub.driveFolderUrl && (
+                    {safeExternalUrl(selectedSub.driveFolderUrl) && (
                       <a
-                        href={selectedSub.driveFolderUrl}
+                        href={safeExternalUrl(selectedSub.driveFolderUrl)!}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-semibold"
@@ -461,25 +462,30 @@ export function SubmissionsReviewView({
                   </div>
                   {selectedSub.driveFiles && selectedSub.driveFiles.length > 0 && (
                     <ul className="divide-y divide-faetec-700/10">
-                      {selectedSub.driveFiles.map((f) => (
-                        <li key={f.id} className="py-1.5 flex items-center justify-between gap-2">
-                          <span className="truncate text-slate-800">
-                            {f.name}{' '}
-                            <span className="text-slate-500">
-                              ({f.kind === 'nota_fiscal' ? 'NF-e' : 'Complemento'})
+                      {selectedSub.driveFiles.map((f) => {
+                        const safeLink = safeExternalUrl(f.webViewLink);
+                        return (
+                          <li key={f.id} className="py-1.5 flex items-center justify-between gap-2">
+                            <span className="truncate text-slate-800">
+                              {f.name}{' '}
+                              <span className="text-slate-500">
+                                ({f.kind === 'nota_fiscal' ? 'NF-e' : 'Complemento'})
+                              </span>
                             </span>
-                          </span>
-                          <a
-                            href={f.webViewLink}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-medium shrink-0"
-                          >
-                            <ExternalLink className="w-3 h-3" />
-                            <span>Abrir</span>
-                          </a>
-                        </li>
-                      ))}
+                            {safeLink && (
+                              <a
+                                href={safeLink}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-medium shrink-0"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                <span>Abrir</span>
+                              </a>
+                            )}
+                          </li>
+                        );
+                      })}
                     </ul>
                   )}
                 </div>
@@ -537,9 +543,9 @@ export function SubmissionsReviewView({
                                 : 'Datasheet pendente/não conforme'}
                             </span>
                           )}
-                          {it.datasheetUrl && (
+                          {safeExternalUrl(it.datasheetUrl) && (
                             <a
-                              href={it.datasheetUrl}
+                              href={safeExternalUrl(it.datasheetUrl)!}
                               target="_blank"
                               rel="noopener noreferrer"
                               className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-medium"
@@ -573,7 +579,7 @@ export function SubmissionsReviewView({
             <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex flex-wrap justify-end gap-2.5">
               <button
                 type="button"
-                onClick={() => exportMySubmissionPdf(selectedSub)}
+                onClick={() => void exportMySubmissionPdf(selectedSub)}
                 className="inline-flex items-center gap-2 px-4 py-2 border border-faetec-700/40 bg-white text-faetec-700 text-xs font-semibold rounded-lg hover:bg-faetec-50 cursor-pointer"
               >
                 <Download className="w-4 h-4" />

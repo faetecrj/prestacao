@@ -1,5 +1,6 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import express, { type Request, type Response, type NextFunction } from 'express';
+import crypto from 'crypto';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
@@ -19,6 +20,177 @@ const OPENROUTER_MODEL =
 
 const GEMINI_API_KEY =
   process.env.prestacao || process.env.PRESTACAO || process.env.GEMINI_API_KEY;
+
+function resolveFirebaseProjectId(): string {
+  const fromEnv = (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || '').trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as { projectId?: unknown };
+      if (typeof cfg.projectId === 'string' && cfg.projectId.trim()) {
+        return cfg.projectId.trim();
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+  return '';
+}
+
+const FIREBASE_PROJECT_ID = resolveFirebaseProjectId();
+const GOOGLE_JWKS_URL =
+  'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
+const FAETEC_EMAIL_REGEX = /^[a-z0-9._%+-]+@(?:[a-z0-9-]+\.)*faetec\.rj\.gov\.br$/i;
+
+interface JwkEntry {
+  kid: string;
+  kty: string;
+  n: string;
+  e: string;
+  alg?: string;
+  use?: string;
+}
+
+let cachedJwks: { keys: Map<string, crypto.KeyObject>; expiresAt: number } = {
+  keys: new Map(),
+  expiresAt: 0,
+};
+
+async function getFirebasePublicKey(kid: string, forceRefresh = false): Promise<crypto.KeyObject | null> {
+  const now = Date.now();
+  if (!forceRefresh && cachedJwks.expiresAt > now && cachedJwks.keys.has(kid)) {
+    return cachedJwks.keys.get(kid) ?? null;
+  }
+
+  const resp = await fetch(GOOGLE_JWKS_URL);
+  if (!resp.ok) {
+    throw new Error('Falha ao consultar chaves públicas de autenticação.');
+  }
+
+  const cacheControl = resp.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const ttlMs = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) * 1000 : 3600 * 1000;
+
+  const body = (await resp.json()) as { keys?: JwkEntry[] };
+  const map = new Map<string, crypto.KeyObject>();
+  for (const jwk of body.keys || []) {
+    if (jwk.kid && jwk.kty === 'RSA' && jwk.n && jwk.e) {
+      const keyObj = crypto.createPublicKey({
+        key: { kty: 'RSA', n: jwk.n, e: jwk.e },
+        format: 'jwk',
+      });
+      map.set(jwk.kid, keyObj);
+    }
+  }
+  cachedJwks = { keys: map, expiresAt: now + ttlMs };
+  return map.get(kid) ?? null;
+}
+
+function decodeBase64UrlJson<T>(segment: string): T {
+  const normalized = segment.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+  return JSON.parse(Buffer.from(padded, 'base64').toString('utf-8')) as T;
+}
+
+function decodeBase64UrlBuffer(segment: string): Buffer {
+  const normalized = segment.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+  return Buffer.from(padded, 'base64');
+}
+
+interface VerifiedTokenPayload {
+  iss?: string;
+  aud?: string;
+  sub?: string;
+  exp?: number;
+  iat?: number;
+  email?: string;
+  email_verified?: boolean;
+}
+
+async function verifyFirebaseIdToken(token: string): Promise<VerifiedTokenPayload> {
+  const parts = token.split('.');
+  if (parts.length !== 3) {
+    throw new Error('Token de autenticação malformado.');
+  }
+  const [headerB64, payloadB64, signatureB64] = parts;
+  const header = decodeBase64UrlJson<{ alg?: string; kid?: string }>(headerB64);
+  if (header.alg !== 'RS256' || typeof header.kid !== 'string' || !header.kid) {
+    throw new Error('Algoritmo ou identificador de chave inválido.');
+  }
+
+  let pubKey = await getFirebasePublicKey(header.kid);
+  if (!pubKey) {
+    pubKey = await getFirebasePublicKey(header.kid, true);
+  }
+  if (!pubKey) {
+    throw new Error('Chave de assinatura do token não encontrada.');
+  }
+
+  const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, 'utf-8');
+  const signature = decodeBase64UrlBuffer(signatureB64);
+  const validSig = crypto.verify('RSA-SHA256', signingInput, pubKey, signature);
+  if (!validSig) {
+    throw new Error('Assinatura do token inválida.');
+  }
+
+  const payload = decodeBase64UrlJson<VerifiedTokenPayload>(payloadB64);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!FIREBASE_PROJECT_ID) {
+    throw new Error('FIREBASE_PROJECT_ID não configurado no servidor.');
+  }
+  if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) {
+    throw new Error('Emissor do token inválido.');
+  }
+  if (payload.aud !== FIREBASE_PROJECT_ID) {
+    throw new Error('Audiência do token inválida.');
+  }
+  if (typeof payload.sub !== 'string' || payload.sub.length === 0 || payload.sub.length > 128) {
+    throw new Error('Identificador de usuário inválido.');
+  }
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+    throw new Error('Sessão expirada. Faça login novamente.');
+  }
+  if (typeof payload.iat !== 'number' || payload.iat > nowSec + 60) {
+    throw new Error('Token ainda não válido.');
+  }
+  return payload;
+}
+
+async function requireFaetecAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+  const authHeader = req.headers.authorization || '';
+  if (!authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Autenticação obrigatória. Faça login com sua conta FAETEC.' });
+    return;
+  }
+  const idToken = authHeader.slice(7).trim();
+  if (!idToken) {
+    res.status(401).json({ error: 'Token de autenticação ausente.' });
+    return;
+  }
+  try {
+    const claims = await verifyFirebaseIdToken(idToken);
+    if (claims.email_verified !== true || !claims.email || !FAETEC_EMAIL_REGEX.test(claims.email)) {
+      res.status(403).json({
+        error: 'Acesso restrito a contas verificadas do domínio *.faetec.rj.gov.br.',
+      });
+      return;
+    }
+    next();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Token inválido.';
+    res.status(401).json({ error: sanitizeErrorMessage(msg) });
+  }
+}
+
+function sanitizeErrorMessage(raw: string): string {
+  return raw
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, '[REDACTED_KEY]')
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}\b/g, '[REDACTED_KEY]')
+    .slice(0, 280);
+}
 
 const ai = new GoogleGenAI({
   apiKey: GEMINI_API_KEY,
@@ -817,13 +989,24 @@ async function researchDatasheetOnline(params: {
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+  app.use('/api', (_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
   app.use(express.json({ limit: '20mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ status: 'ok', service: 'faetec-cota-tecnologica' });
   });
 
-  app.post('/api/analyze-invoice', async (req: Request, res: Response) => {
+  app.post('/api/analyze-invoice', requireFaetecAuth, async (req: Request, res: Response) => {
     const parsed = AnalyzeRequestSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
@@ -836,7 +1019,7 @@ async function startServer() {
     if (!OPENROUTER_API_KEY && !GEMINI_API_KEY) {
       res.status(503).json({
         error:
-          'Nenhuma chave de IA está configurada neste ambiente (cadastre "openrouter" em Settings > Secrets).',
+          'Nenhuma chave de IA está configurada neste ambiente (defina OPENROUTER_API_KEY no arquivo .env do servidor).',
       });
       return;
     }
@@ -1109,12 +1292,12 @@ async function startServer() {
         return;
       }
       res.status(502).json({
-        error: `Falha ao analisar o documento fiscal com IA: ${message}`,
+        error: `Falha ao analisar o documento fiscal com IA: ${sanitizeErrorMessage(message)}`,
       });
     }
   });
 
-  app.post('/api/research-datasheet', async (req: Request, res: Response) => {
+  app.post('/api/research-datasheet', requireFaetecAuth, async (req: Request, res: Response) => {
     const parsed = DatasheetResearchRequestSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
@@ -1126,7 +1309,7 @@ async function startServer() {
 
     if (!OPENROUTER_API_KEY && !GEMINI_API_KEY) {
       res.status(503).json({
-        error: 'Nenhuma chave de IA está configurada neste ambiente (cadastre "openrouter" em Settings > Secrets).',
+        error: 'Nenhuma chave de IA está configurada neste ambiente (defina OPENROUTER_API_KEY no arquivo .env do servidor).',
       });
       return;
     }
@@ -1142,7 +1325,7 @@ async function startServer() {
       res.json({ result });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Erro ao pesquisar datasheet.';
-      res.status(502).json({ error: message });
+      res.status(502).json({ error: sanitizeErrorMessage(message) });
     }
   });
 

@@ -66,10 +66,12 @@ export async function sendGmailMessage(params: GmailSendParams): Promise<GmailSe
 </body>
 </html>`.trim();
 
+  const safeTo = params.to.replace(/[\r\n]+/g, '').trim();
+  const safeSubject = params.subject.replace(/[\r\n]+/g, ' ').trim();
   const boundary = `faetec_cota_${Date.now()}`;
   const rawMime = [
-    `To: ${params.to}`,
-    `Subject: ${encodeMimeHeader(params.subject)}`,
+    `To: ${safeTo}`,
+    `Subject: ${encodeMimeHeader(safeSubject)}`,
     'MIME-Version: 1.0',
     `Content-Type: multipart/alternative; boundary="${boundary}"`,
     '',

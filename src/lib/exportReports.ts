@@ -22,11 +22,306 @@ export interface ExportBundle {
   generatedBy: string;
 }
 
+export interface ProcessesExportBundle {
+  users: UserProfile[];
+  submissions: Submission[];
+  generatedBy: string;
+}
+
+const FAETEC_LOGO_PATH = '/assets/aistudio/Faetec-2021_00088532_0_7cafa2af.jpg';
+let cachedLogoDataUrl: string | null = null;
+
+async function loadFaetecLogoDataUrl(): Promise<string | null> {
+  if (cachedLogoDataUrl) return cachedLogoDataUrl;
+  try {
+    const res = await fetch(FAETEC_LOGO_PATH);
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    const rawDataUrl = await new Promise<string | null>((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(blob);
+    });
+    if (!rawDataUrl) return null;
+
+    // Trim top/bottom white margins of the official 800x450 logo so it sits cleanly in report headers
+    const cropped = await new Promise<string>((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const cropY = Math.round(img.height * 0.28);
+        const cropH = Math.max(1, Math.round(img.height * 0.44));
+        const cropX = Math.round(img.width * 0.08);
+        const cropW = Math.max(1, Math.round(img.width * 0.84));
+        const canvas = document.createElement('canvas');
+        canvas.width = cropW;
+        canvas.height = cropH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(rawDataUrl);
+          return;
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, cropW, cropH);
+        ctx.drawImage(img, cropX, cropY, cropW, cropH, 0, 0, cropW, cropH);
+        resolve(canvas.toDataURL('image/jpeg', 0.92));
+      };
+      img.onerror = () => resolve(rawDataUrl);
+      img.src = rawDataUrl;
+    });
+
+    cachedLogoDataUrl = cropped;
+    return cropped;
+  } catch {
+    return null;
+  }
+}
+
+function drawHeaderLogo(
+  doc: jsPDF,
+  logoDataUrl: string | null,
+  x: number,
+  y: number,
+  boxW: number,
+  boxH: number
+): number {
+  if (!logoDataUrl) return x;
+  try {
+    doc.setFillColor(255, 255, 255);
+    doc.roundedRect(x, y, boxW, boxH, 1.5, 1.5, 'F');
+    const padX = 2;
+    const padY = 1.5;
+    const innerW = boxW - padX * 2;
+    const innerH = boxH - padY * 2;
+    const props = doc.getImageProperties(logoDataUrl);
+    const ratio = Math.min(innerW / props.width, innerH / props.height);
+    const rw = props.width * ratio;
+    const rh = props.height * ratio;
+    const ix = x + (boxW - rw) / 2;
+    const iy = y + (boxH - rh) / 2;
+    doc.addImage(logoDataUrl, detectJsPdfImageFormat(logoDataUrl), ix, iy, rw, rh);
+    return x + boxW + 5;
+  } catch {
+    return x;
+  }
+}
+
 function getFileStamp(): string {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
     d.getDate()
   ).padStart(2, '0')}`;
+}
+
+export function exportProcessesReportExcel(bundle: ProcessesExportBundle): void {
+  const wb = XLSX.utils.book_new();
+
+  const totalUsers = bundle.users.length;
+  const submittedCount = bundle.submissions.length;
+  const pendingCount = bundle.users.filter(
+    (u) => u.submissionStatus === 'nao_enviado' || u.submissionStatus === 'pendente'
+  ).length;
+  const regularCount = bundle.submissions.filter((s) => s.status === 'regular').length;
+  const irregularCount = bundle.submissions.filter(
+    (s) => s.status === 'irregular' || s.status === 'recurso'
+  ).length;
+  const totalApproved = bundle.submissions
+    .filter((s) => s.status === 'regular')
+    .reduce((sum, s) => sum + (s.reimbursementAmount || 0), 0);
+
+  const rows: Array<Array<string | number>> = [
+    ['FAETEC · COTA TECNOLÓGICA — RELATÓRIO DE PROCESSOS'],
+    ['Fundamento Legal', 'Decreto Estadual nº 50.585 de 18/12/2026'],
+    ['Gerado em', formatDateTimeBR(new Date())],
+    ['Responsável pela extração', bundle.generatedBy],
+    [],
+    [
+      'Total Servidores',
+      'Prestaram Contas',
+      'Pendentes',
+      'Regulares',
+      'Irregulares / Recurso',
+      'Total Atestado (Regulares)',
+    ],
+    [
+      totalUsers,
+      submittedCount,
+      pendingCount,
+      regularCount,
+      irregularCount,
+      formatBRL(totalApproved),
+    ],
+    [],
+    [
+      'Protocolo',
+      'Servidor',
+      'CPF',
+      'E-mail',
+      'Unidade',
+      'NF-e',
+      'Emissão',
+      'Valor (R$)',
+      'Atestado (R$)',
+      'Status',
+      'Obs. / Erros',
+    ],
+  ];
+
+  if (bundle.submissions.length === 0) {
+    rows.push(['—', 'Nenhuma prestação registrada até o momento.', '', '', '', '', '', '', '', '', '']);
+  } else {
+    for (const s of bundle.submissions) {
+      rows.push([
+        s.protocol,
+        s.userName,
+        s.userCpf || s.buyerCpfOnInvoice || '',
+        s.userEmail,
+        s.domainUnit,
+        s.invoiceNumber,
+        formatDateBR(s.issueDate),
+        Number(s.totalAmount || 0).toFixed(2),
+        Number(s.reimbursementAmount || 0).toFixed(2),
+        STATUS_LABELS[s.status],
+        s.manualOverride
+          ? `Override: ${s.overrideReason}`
+          : s.aiAnalysis?.issues?.[0] || 'Conforme',
+      ]);
+    }
+  }
+
+  const ws = XLSX.utils.aoa_to_sheet(rows);
+  ws['!cols'] = [
+    { wch: 16 },
+    { wch: 28 },
+    { wch: 17 },
+    { wch: 32 },
+    { wch: 14 },
+    { wch: 14 },
+    { wch: 13 },
+    { wch: 14 },
+    { wch: 14 },
+    { wch: 14 },
+    { wch: 42 },
+  ];
+  XLSX.utils.book_append_sheet(wb, ws, 'Processos');
+  XLSX.writeFile(wb, `processos-cota-tecnologica-faetec-${getFileStamp()}.xlsx`);
+}
+
+export async function exportProcessesReportPdf(bundle: ProcessesExportBundle): Promise<void> {
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const logoDataUrl = await loadFaetecLogoDataUrl();
+
+  // Header band with official FAETEC logo
+  doc.setFillColor(11, 78, 162);
+  doc.rect(0, 0, pageWidth, 24, 'F');
+  const textX = drawHeaderLogo(doc, logoDataUrl, 14, 5, 34, 14);
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(14);
+  doc.text('FAETEC · COTA TECNOLÓGICA — TODOS OS PROCESSOS', textX, 11);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.text(
+    `Decreto Estadual nº 50.585/2026  |  Gerado em ${formatDateTimeBR(new Date())}  |  Por: ${bundle.generatedBy}`,
+    textX,
+    18
+  );
+
+  // KPIs
+  const totalUsers = bundle.users.length;
+  const submitted = bundle.submissions.length;
+  const pending = bundle.users.filter(
+    (u) => u.submissionStatus === 'nao_enviado' || u.submissionStatus === 'pendente'
+  ).length;
+  const regular = bundle.submissions.filter((s) => s.status === 'regular').length;
+  const irregular = bundle.submissions.filter(
+    (s) => s.status === 'irregular' || s.status === 'recurso'
+  ).length;
+  const totalApproved = bundle.submissions
+    .filter((s) => s.status === 'regular')
+    .reduce((sum, s) => sum + (s.reimbursementAmount || 0), 0);
+
+  doc.setTextColor(15, 23, 42);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.text('Resumo Consolidado', 14, 34);
+
+  autoTable(doc, {
+    startY: 37,
+    head: [[
+      'Total Servidores',
+      'Prestaram Contas',
+      'Pendentes',
+      'Regulares',
+      'Irregulares / Recurso',
+      'Total Atestado (Regulares)',
+    ]],
+    body: [[
+      String(totalUsers),
+      String(submitted),
+      String(pending),
+      String(regular),
+      String(irregular),
+      formatBRL(totalApproved),
+    ]],
+    theme: 'grid',
+    headStyles: { fillColor: [9, 62, 130], textColor: 255, fontSize: 9 },
+    bodyStyles: { fontSize: 10, fontStyle: 'bold', halign: 'center' },
+    margin: { left: 14, right: 14 },
+  });
+
+  // Page 1 table ONLY (including CPF) — no audit history, no Minha Prestação, no NF-e pages
+  const afterKpiY =
+    (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 58;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.text('Prestações de Contas Registradas', 14, afterKpiY + 10);
+
+  autoTable(doc, {
+    startY: afterKpiY + 13,
+    head: [[
+      'Protocolo',
+      'Servidor',
+      'CPF',
+      'E-mail',
+      'Unidade',
+      'NF-e',
+      'Emissão',
+      'Valor (R$)',
+      'Atestado',
+      'Status',
+      'Obs. / Erros',
+    ]],
+    body: bundle.submissions.length
+      ? bundle.submissions.map((s) => [
+          s.protocol,
+          s.userName,
+          s.userCpf || s.buyerCpfOnInvoice || '—',
+          s.userEmail,
+          s.domainUnit,
+          s.invoiceNumber,
+          formatDateBR(s.issueDate),
+          formatBRL(s.totalAmount),
+          formatBRL(s.reimbursementAmount),
+          STATUS_LABELS[s.status],
+          s.manualOverride
+            ? `Override: ${s.overrideReason}`.slice(0, 80)
+            : (s.aiAnalysis?.issues?.[0] || 'Conforme').slice(0, 80),
+        ])
+      : [['—', 'Nenhuma prestação registrada até o momento.', '', '', '', '', '', '', '', '', '']],
+    theme: 'striped',
+    headStyles: { fillColor: [11, 78, 162], textColor: 255, fontSize: 7.5 },
+    bodyStyles: { fontSize: 7, textColor: [30, 41, 59] },
+    columnStyles: {
+      2: { cellWidth: 25 },
+      7: { halign: 'right' },
+      8: { halign: 'right' },
+    },
+    margin: { left: 14, right: 14 },
+  });
+
+  doc.save(`processos-cota-tecnologica-faetec-${getFileStamp()}.pdf`);
 }
 
 export function exportFullReportExcel(bundle: ExportBundle): void {
@@ -161,22 +456,24 @@ export function exportFullReportExcel(bundle: ExportBundle): void {
   XLSX.writeFile(wb, `cota-tecnologica-faetec-${getFileStamp()}.xlsx`);
 }
 
-export function exportFullReportPdf(bundle: ExportBundle): void {
+export async function exportFullReportPdf(bundle: ExportBundle): Promise<void> {
   const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
+  const logoDataUrl = await loadFaetecLogoDataUrl();
 
   // Header band
   doc.setFillColor(11, 78, 162);
   doc.rect(0, 0, pageWidth, 24, 'F');
+  const textX = drawHeaderLogo(doc, logoDataUrl, 14, 5, 34, 14);
   doc.setTextColor(255, 255, 255);
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(14);
-  doc.text('FAETEC · COTA TECNOLÓGICA — RELATÓRIO GERENCIAL', 14, 11);
+  doc.text('FAETEC · COTA TECNOLÓGICA — RELATÓRIO GERENCIAL', textX, 11);
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9);
   doc.text(
     `Decreto Estadual nº 50.585/2026  |  Gerado em ${formatDateTimeBR(new Date())}  |  Por: ${bundle.generatedBy}`,
-    14,
+    textX,
     18
   );
 
@@ -295,7 +592,13 @@ export function exportFullReportPdf(bundle: ExportBundle): void {
 
   // Append "Minha Prestação" & stored invoice pages for each submission (up to 30)
   bundle.submissions.slice(0, 30).forEach((sub) => {
-    appendSubmissionDetailAndInvoicePages(doc, sub, sub.previewThumbnail || undefined, true);
+    appendSubmissionDetailAndInvoicePages(
+      doc,
+      sub,
+      sub.previewThumbnail || undefined,
+      true,
+      logoDataUrl
+    );
   });
 
   doc.save(`cota-tecnologica-faetec-${getFileStamp()}.pdf`);
@@ -316,7 +619,8 @@ function appendSubmissionDetailAndInvoicePages(
   doc: jsPDF,
   sub: Submission,
   invoiceDataUrl?: string,
-  addFirstPage = false
+  addFirstPage = false,
+  logoDataUrl: string | null = null
 ): void {
   if (addFirstPage) {
     doc.addPage();
@@ -328,15 +632,16 @@ function appendSubmissionDetailAndInvoicePages(
   // Header band
   doc.setFillColor(11, 78, 162);
   doc.rect(0, 0, pageWidth, 24, 'F');
+  const textX = drawHeaderLogo(doc, logoDataUrl, margin, 5, 32, 14);
   doc.setTextColor(255, 255, 255);
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(13);
-  doc.text('MINHA PRESTAÇÃO DE CONTAS — COTA TECNOLÓGICA FAETEC', margin, 11);
+  doc.setFontSize(12);
+  doc.text('MINHA PRESTAÇÃO DE CONTAS — COTA TECNOLÓGICA FAETEC', textX, 11);
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8.5);
+  doc.setFontSize(8.2);
   doc.text(
     `Decreto Estadual nº 50.585/2026  |  Protocolo: ${sub.protocol}  |  Situação: ${STATUS_LABELS[sub.status]}`,
-    margin,
+    textX,
     18
   );
 
@@ -565,12 +870,13 @@ function appendSubmissionDetailAndInvoicePages(
   }
 }
 
-export function exportMySubmissionPdf(
+export async function exportMySubmissionPdf(
   submission: Submission,
   invoiceDataUrl?: string
-): void {
+): Promise<void> {
+  const logoDataUrl = await loadFaetecLogoDataUrl();
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-  appendSubmissionDetailAndInvoicePages(doc, submission, invoiceDataUrl, false);
+  appendSubmissionDetailAndInvoicePages(doc, submission, invoiceDataUrl, false, logoDataUrl);
   doc.save(`minha-prestacao-${submission.protocol}-${getFileStamp()}.pdf`);
 }
 

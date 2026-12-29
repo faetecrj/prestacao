@@ -28,6 +28,7 @@ import {
   formatCpf,
   formatDateBR,
   formatDateTimeBR,
+  safeExternalUrl,
   type AiAnalysisResult,
   type AuthorizedModel,
   type DecreeSettings,
@@ -37,6 +38,7 @@ import {
   type Submission,
   type UserProfile,
 } from '../types';
+import { getAuthIdToken } from '../lib/firebase';
 import {
   attachDriveFilesToSubmission,
   autoRegisterDatasheetModels,
@@ -162,9 +164,17 @@ export function SubmissionWizard({
           datasheetUrl: m.datasheetUrl,
         }));
 
+      const idToken = await getAuthIdToken();
+      if (!idToken) {
+        throw new Error('Sessão expirada. Faça login novamente para analisar a Nota Fiscal.');
+      }
+
       const response = await fetch('/api/analyze-invoice', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
         body: JSON.stringify({
           fileBase64: base64,
           mimeType: file.type,
@@ -559,7 +569,7 @@ export function SubmissionWizard({
           latestSubmission.driveFileMimeType
         );
       }
-      exportMySubmissionPdf(
+      await exportMySubmissionPdf(
         latestSubmission,
         fullImage || latestSubmission.previewThumbnail || undefined
       );
@@ -922,17 +932,20 @@ export function SubmissionWizard({
                           </td>
                           <td className="px-4 py-3 text-xs text-slate-600 max-w-xs">
                             <p>{it.datasheetSpecs || it.detectedSpecs || '—'}</p>
-                            {it.datasheetUrl && (
-                              <a
-                                href={it.datasheetUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-medium mt-1"
-                              >
-                                <ExternalLink className="w-3 h-3" />
-                                <span>Datasheet</span>
-                              </a>
-                            )}
+                            {(() => {
+                              const safeUrl = safeExternalUrl(it.datasheetUrl);
+                              return safeUrl ? (
+                                <a
+                                  href={safeUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-medium mt-1"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                  <span>Datasheet</span>
+                                </a>
+                              ) : null;
+                            })()}
                           </td>
                           <td className="px-4 py-3 text-right font-mono tabular-nums text-slate-900 whitespace-nowrap">
                             {formatBRL(it.totalPrice)}
@@ -964,17 +977,20 @@ export function SubmissionWizard({
                       {latestSubmission.manufacturerInfo}
                     </p>
                   )}
-                  {latestSubmission.manufacturerDatasheetUrl && (
-                    <a
-                      href={latestSubmission.manufacturerDatasheetUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-medium"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      <span>Abrir datasheet / página oficial do fabricante</span>
-                    </a>
-                  )}
+                  {(() => {
+                    const safeMfrUrl = safeExternalUrl(latestSubmission.manufacturerDatasheetUrl);
+                    return safeMfrUrl ? (
+                      <a
+                        href={safeMfrUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-medium"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Abrir datasheet / página oficial do fabricante</span>
+                      </a>
+                    ) : null;
+                  })()}
                 </div>
               )}
 
@@ -1008,42 +1024,50 @@ export function SubmissionWizard({
                       )}
                       <span>Salvar arquivo no Drive</span>
                     </button>
-                    {latestSubmission.driveFolderUrl && (
-                      <a
-                        href={latestSubmission.driveFolderUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-semibold"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>Abrir pasta</span>
-                      </a>
-                    )}
+                    {(() => {
+                      const safeFolderUrl = safeExternalUrl(latestSubmission.driveFolderUrl);
+                      return safeFolderUrl ? (
+                        <a
+                          href={safeFolderUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-semibold"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Abrir pasta</span>
+                        </a>
+                      ) : null;
+                    })()}
                   </div>
                 </div>
 
                 {latestSubmission.driveFiles && latestSubmission.driveFiles.length > 0 ? (
                   <ul className="divide-y divide-faetec-700/10 bg-white border border-faetec-700/15 rounded-lg overflow-hidden">
-                    {latestSubmission.driveFiles.map((f) => (
-                      <li key={f.id} className="px-3.5 py-2 flex items-center justify-between gap-3">
-                        <div className="min-w-0">
-                          <p className="font-medium text-slate-900 truncate">{f.name}</p>
-                          <p className="text-[11px] text-slate-500">
-                            {f.kind === 'nota_fiscal' ? 'Nota Fiscal' : 'Complemento do fabricante'} ·{' '}
-                            {formatDateTimeBR(f.uploadedAt)}
-                          </p>
-                        </div>
-                        <a
-                          href={f.webViewLink}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-semibold shrink-0"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                          <span>Abrir</span>
-                        </a>
-                      </li>
-                    ))}
+                    {latestSubmission.driveFiles.map((f) => {
+                      const safeFileUrl = safeExternalUrl(f.webViewLink);
+                      return (
+                        <li key={f.id} className="px-3.5 py-2 flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <p className="font-medium text-slate-900 truncate">{f.name}</p>
+                            <p className="text-[11px] text-slate-500">
+                              {f.kind === 'nota_fiscal' ? 'Nota Fiscal' : 'Complemento do fabricante'} ·{' '}
+                              {formatDateTimeBR(f.uploadedAt)}
+                            </p>
+                          </div>
+                          {safeFileUrl && (
+                            <a
+                              href={safeFileUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-semibold shrink-0"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              <span>Abrir</span>
+                            </a>
+                          )}
+                        </li>
+                      );
+                    })}
                   </ul>
                 ) : (
                   <p className="text-slate-600">
@@ -1065,17 +1089,20 @@ export function SubmissionWizard({
                   Arquivo: {latestSubmission.fileName || 'nota-fiscal'} · Pasta: {DRIVE_ROOT_FOLDER_NAME}/{sanitizeCpfFolderName(latestSubmission.userCpf || cpf)}
                 </p>
               </div>
-              {latestSubmission.driveFileUrl && (
-                <a
-                  href={latestSubmission.driveFileUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="no-print inline-flex items-center gap-1 text-xs font-semibold text-faetec-700 hover:underline"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>Abrir NF-e no Google Drive</span>
-                </a>
-              )}
+              {(() => {
+                const safeDriveUrl = safeExternalUrl(latestSubmission.driveFileUrl);
+                return safeDriveUrl ? (
+                  <a
+                    href={safeDriveUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="no-print inline-flex items-center gap-1 text-xs font-semibold text-faetec-700 hover:underline"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Abrir NF-e no Google Drive</span>
+                  </a>
+                ) : null;
+              })()}
             </div>
 
             <div className="p-6">
@@ -1100,19 +1127,22 @@ export function SubmissionWizard({
                     Arquivo: <span className="font-mono">{latestSubmission.fileName || 'nota-fiscal.pdf'}</span> · Hash:{' '}
                     <span className="font-mono">{(latestSubmission.fileHash || '—').slice(0, 32)}</span>
                   </p>
-                  {latestSubmission.driveFileUrl && (
-                    <p className="pt-1">
-                      <a
-                        href={latestSubmission.driveFileUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-faetec-700 font-semibold hover:underline"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>Visualizar arquivo completo no Google Drive</span>
-                      </a>
-                    </p>
-                  )}
+                  {(() => {
+                    const safeDriveUrl = safeExternalUrl(latestSubmission.driveFileUrl);
+                    return safeDriveUrl ? (
+                      <p className="pt-1">
+                        <a
+                          href={safeDriveUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-faetec-700 font-semibold hover:underline"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Visualizar arquivo completo no Google Drive</span>
+                        </a>
+                      </p>
+                    ) : null;
+                  })()}
                 </div>
               )}
             </div>
@@ -1599,17 +1629,20 @@ export function SubmissionWizard({
                                     : 'Datasheet não confirmou conformidade integral'}
                                 </span>
                               )}
-                              {it.datasheetUrl && (
-                                <a
-                                  href={it.datasheetUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-medium"
-                                >
-                                  <ExternalLink className="w-3 h-3" />
-                                  <span>Ver datasheet</span>
-                                </a>
-                              )}
+                              {(() => {
+                                const safeItemUrl = safeExternalUrl(it.datasheetUrl);
+                                return safeItemUrl ? (
+                                  <a
+                                    href={safeItemUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-medium"
+                                  >
+                                    <ExternalLink className="w-3 h-3" />
+                                    <span>Ver datasheet</span>
+                                  </a>
+                                ) : null;
+                              })()}
                             </div>
                           </div>
                           <div className="text-right shrink-0">

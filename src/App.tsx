@@ -31,7 +31,12 @@ import {
   syncUserOnSignIn,
 } from './lib/firestoreService';
 import { sendGmailMessage } from './lib/gmail';
-import { exportFullReportExcel, exportFullReportPdf } from './lib/exportReports';
+import {
+  exportFullReportExcel,
+  exportFullReportPdf,
+  exportProcessesReportExcel,
+  exportProcessesReportPdf,
+} from './lib/exportReports';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { SignedOutLanding } from './components/SignedOutLanding';
 import { Sidebar, type NavTab } from './components/Sidebar';
@@ -227,9 +232,31 @@ function MainApp() {
   }, [isStaff, refreshAdminLogs]);
 
   // Export handlers
-  const handleExport = async (format: 'pdf' | 'excel') => {
+  const handleExport = async (
+    format: 'pdf' | 'excel',
+    options?: { scope?: 'full' | 'processos'; filteredSubmissions?: Submission[] }
+  ) => {
     if (!profile) return;
     try {
+      const scope = options?.scope ?? 'full';
+      const generatedBy = `${profile.displayName} (${profile.email})`;
+
+      if (scope === 'processos') {
+        const processosBundle = {
+          users: allUsers,
+          submissions: options?.filteredSubmissions ?? allSubmissions,
+          generatedBy,
+        };
+        if (format === 'excel') {
+          exportProcessesReportExcel(processosBundle);
+          showToast('Relatório Excel de processos gerado com sucesso.', 'success');
+        } else {
+          await exportProcessesReportPdf(processosBundle);
+          showToast('Relatório PDF de processos gerado com sucesso.', 'success');
+        }
+        return;
+      }
+
       const [freshAudit, freshAccess] = await Promise.all([
         auditLogs.length ? Promise.resolve(auditLogs) : fetchAuditLogs(250),
         accessLogs.length ? Promise.resolve(accessLogs) : fetchAccessLogs(250),
@@ -239,13 +266,13 @@ function MainApp() {
         submissions: allSubmissions,
         auditLogs: freshAudit,
         accessLogs: freshAccess,
-        generatedBy: `${profile.displayName} (${profile.email})`,
+        generatedBy,
       };
       if (format === 'excel') {
         exportFullReportExcel(bundle);
         showToast('Relatório Excel (.xlsx) gerado com sucesso.', 'success');
       } else {
-        exportFullReportPdf(bundle);
+        await exportFullReportPdf(bundle);
         showToast('Relatório PDF gerado com sucesso.', 'success');
       }
     } catch (err) {
@@ -478,8 +505,18 @@ function MainApp() {
               submissions={allSubmissions}
               settings={settings}
               onRequestEmailNotify={openIrregularEmailModal}
-              onExportPdf={() => void handleExport('pdf')}
-              onExportExcel={() => void handleExport('excel')}
+              onExportPdf={(filteredRows) =>
+                void handleExport('pdf', {
+                  scope: 'processos',
+                  filteredSubmissions: filteredRows,
+                })
+              }
+              onExportExcel={(filteredRows) =>
+                void handleExport('excel', {
+                  scope: 'processos',
+                  filteredSubmissions: filteredRows,
+                })
+              }
               onNotifyToast={showToast}
             />
           )}

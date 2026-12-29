@@ -10,14 +10,38 @@ import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { OperationType, isFaetecEmail } from '../types';
 
-const app = initializeApp(firebaseConfig);
+const env = import.meta.env;
+const resolvedFirebaseConfig = {
+  ...firebaseConfig,
+  apiKey: env.VITE_FIREBASE_API_KEY || firebaseConfig.apiKey,
+  authDomain: env.VITE_FIREBASE_AUTH_DOMAIN || firebaseConfig.authDomain,
+  projectId: env.VITE_FIREBASE_PROJECT_ID || firebaseConfig.projectId,
+  storageBucket: env.VITE_FIREBASE_STORAGE_BUCKET || firebaseConfig.storageBucket,
+  messagingSenderId:
+    env.VITE_FIREBASE_MESSAGING_SENDER_ID || firebaseConfig.messagingSenderId,
+  appId: env.VITE_FIREBASE_APP_ID || firebaseConfig.appId,
+  firestoreDatabaseId:
+    env.VITE_FIREBASE_DATABASE_ID ||
+    ('firestoreDatabaseId' in firebaseConfig &&
+    typeof firebaseConfig.firestoreDatabaseId === 'string'
+      ? firebaseConfig.firestoreDatabaseId
+      : ''),
+};
+
+const app = initializeApp(resolvedFirebaseConfig);
 const FIRESTORE_DATABASE_ID =
-  ('firestoreDatabaseId' in firebaseConfig &&
-    typeof firebaseConfig.firestoreDatabaseId === 'string' &&
-    firebaseConfig.firestoreDatabaseId) ||
-  'ai-studio-17fc893b-a5b8-452a-b72a-9b226bd189e5';
+  resolvedFirebaseConfig.firestoreDatabaseId || 'ai-studio-17fc893b-a5b8-452a-b72a-9b226bd189e5';
 export const db = getFirestore(app, FIRESTORE_DATABASE_ID);
 export const auth = getAuth(app);
+
+export async function getAuthIdToken(): Promise<string | null> {
+  if (!auth.currentUser) return null;
+  try {
+    return await auth.currentUser.getIdToken();
+  } catch {
+    return null;
+  }
+}
 
 const provider = new GoogleAuthProvider();
 provider.addScope('https://www.googleapis.com/auth/gmail.send');

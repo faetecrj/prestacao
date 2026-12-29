@@ -16,11 +16,13 @@ import {
 import {
   CATEGORY_LABELS,
   formatDateBR,
+  safeExternalUrl,
   type AuthorizedModel,
   type DatasheetResearchResult,
   type DecreeSettings,
   type UserProfile,
 } from '../types';
+import { getAuthIdToken } from '../lib/firebase';
 import {
   autoRegisterDatasheetModels,
   deleteAuthorizedModel,
@@ -125,9 +127,16 @@ export function AuthorizedModelsView({ user, settings, models, onNotifyToast }: 
     setResearching(true);
     setResearchFeedback(null);
     try {
+      const idToken = await getAuthIdToken();
+      if (!idToken) {
+        throw new Error('Sessão expirada. Faça login novamente para pesquisar datasheets.');
+      }
       const response = await fetch('/api/research-datasheet', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
         body: JSON.stringify({
           manufacturer: form.manufacturer.trim(),
           model: form.model.trim(),
@@ -389,17 +398,20 @@ export function AuthorizedModelsView({ user, settings, models, onNotifyToast }: 
                     </td>
                     <td className="px-4 py-3 text-xs text-slate-600 max-w-md">
                       <p className="line-clamp-2">{entry.specsSummary || '—'}</p>
-                      {entry.datasheetUrl && (
-                        <a
-                          href={entry.datasheetUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-medium mt-1"
-                        >
-                          <ExternalLink className="w-3 h-3" />
-                          <span>Abrir datasheet</span>
-                        </a>
-                      )}
+                      {(() => {
+                        const safeDsUrl = safeExternalUrl(entry.datasheetUrl);
+                        return safeDsUrl ? (
+                          <a
+                            href={safeDsUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-medium mt-1"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span>Abrir datasheet</span>
+                          </a>
+                        ) : null;
+                      })()}
                     </td>
                     <td className="px-4 py-3 whitespace-nowrap">
                       <p className="text-xs font-semibold text-slate-800">
