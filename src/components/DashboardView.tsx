@@ -15,16 +15,19 @@ import { Download, FileSpreadsheet, ArrowRight, AlertOctagon } from 'lucide-reac
 import {
   CATEGORY_LABELS,
   STATUS_LABELS,
+  computeUserPortfolioSummary,
   formatBRL,
   formatDateTimeBR,
   type EquipmentCategory,
   type Submission,
+  type UserPortfolioSummary,
   type UserProfile,
 } from '../types';
 
 interface Props {
   users: UserProfile[];
   submissions: Submission[];
+  quotaAmount?: number;
   onExportPdf: () => void;
   onExportExcel: () => void;
   onGoToIrregularities: () => void;
@@ -43,30 +46,59 @@ function formatMonthLabel(key: string): string {
 export function DashboardView({
   users,
   submissions,
+  quotaAmount = 5000,
   onExportPdf,
   onExportExcel,
   onGoToIrregularities,
   onGoToProcesses,
 }: Props) {
+  const portfolios = useMemo(() => {
+    const grouped = new Map<string, Submission[]>();
+    for (const s of submissions) {
+      const list = grouped.get(s.userId) || [];
+      list.push(s);
+      grouped.set(s.userId, list);
+    }
+    const map = new Map<string, UserPortfolioSummary>();
+    for (const [uid, list] of grouped.entries()) {
+      map.set(uid, computeUserPortfolioSummary(list, quotaAmount));
+    }
+    return map;
+  }, [submissions, quotaAmount]);
+
   const metrics = useMemo(() => {
     const totalUsers = users.length;
-    const submitted = submissions.length;
+    const totalInvoices = submissions.length;
+    const submitted = portfolios.size;
     const pendingUsers = users.filter(
-      (u) => u.submissionStatus === 'nao_enviado' || u.submissionStatus === 'pendente'
+      (u) =>
+        !portfolios.has(u.uid) &&
+        (u.submissionStatus === 'nao_enviado' || u.submissionStatus === 'pendente')
     ).length;
-    const regular = submissions.filter((s) => s.status === 'regular').length;
-    const irregular = submissions.filter(
-      (s) => s.status === 'irregular' || s.status === 'recurso'
-    ).length;
-    const inReview = submissions.filter((s) => s.status === 'em_analise').length;
-    const totalApproved = submissions
-      .filter((s) => s.status === 'regular')
-      .reduce((sum, s) => sum + (s.reimbursementAmount || 0), 0);
-    const totalRefund = submissions.reduce((sum, s) => sum + (s.refundDue || 0), 0);
+
+    let regular = 0;
+    let irregular = 0;
+    let inReview = 0;
+    let totalApproved = 0;
+    let totalRefund = 0;
+
+    for (const p of portfolios.values()) {
+      if (p.combinedStatus === 'regular') {
+        regular += 1;
+        totalApproved += p.reimbursementAmount;
+      } else if (p.combinedStatus === 'irregular' || p.combinedStatus === 'recurso') {
+        irregular += 1;
+      } else if (p.combinedStatus === 'em_analise') {
+        inReview += 1;
+      }
+      totalRefund += p.refundDue;
+    }
+
     const adherencePct = totalUsers > 0 ? Math.round((submitted / totalUsers) * 100) : 0;
 
     return {
       totalUsers,
+      totalInvoices,
       submitted,
       pendingUsers,
       regular,
@@ -76,7 +108,7 @@ export function DashboardView({
       totalRefund,
       adherencePct,
     };
-  }, [users, submissions]);
+  }, [users, submissions.length, portfolios]);
 
   const monthlyData = useMemo(() => {
     const map = new Map<
@@ -99,37 +131,55 @@ export function DashboardView({
       });
     }
 
-    for (const s of submissions) {
-      const key = s.monthKey || new Date().toISOString().slice(0, 7);
-      if (!map.has(key)) {
-        map.set(key, {
-          rawKey: key,
-          month: formatMonthLabel(key),
-          regular: 0,
-          irregular: 0,
-          em_analise: 0,
-          valor: 0,
-        });
-      }
-      const bucket = map.get(key)!;
-      if (s.status === 'regular') {
-        bucket.regular += 1;
-        bucket.valor += s.reimbursementAmount || 0;
-      } else if (s.status === 'irregular' || s.status === 'recurso') {
-        bucket.irregular += 1;
-      } else {
-        bucket.em_analise += 1;
+    for (const p of portfolios.values()) {
+      let remainingQuota = quotaAmount;
+      const toTimeMs = (val: unknown): number => {
+        if (!val) return 0;
+        if (typeof val === 'string') return Date.parse(val) || 0;
+        if (typeof val === 'object' && 'toMillis' in val && typeof (val as { toMillis: () => number }).toMillis === 'function') {
+          return (val as { toMillis: () => number }).toMillis();
+        }
+        return 0;
+      };
+      const ordered = [...p.perSubmission].sort(
+        (a, b) => toTimeMs(a.submission.createdAt) - toTimeMs(b.submission.createdAt)
+      );
+      for (const entry of ordered) {
+        const s = entry.submission;
+        const key = s.monthKey || new Date().toISOString().slice(0, 7);
+        if (!map.has(key)) {
+          map.set(key, {
+            rawKey: key,
+            month: formatMonthLabel(key),
+            regular: 0,
+            irregular: 0,
+            em_analise: 0,
+            valor: 0,
+          });
+        }
+        const bucket = map.get(key)!;
+        if (entry.effectiveStatus === 'regular') {
+          bucket.regular += 1;
+          const approvedShare = Math.min(entry.effectiveEligibleAmount, remainingQuota);
+          remainingQuota = Math.max(0, remainingQuota - approvedShare);
+          bucket.valor += approvedShare;
+        } else if (entry.effectiveStatus === 'irregular' || entry.effectiveStatus === 'recurso') {
+          bucket.irregular += 1;
+        } else {
+          bucket.em_analise += 1;
+        }
       }
     }
 
     return Array.from(map.values()).sort((a, b) => a.rawKey.localeCompare(b.rawKey));
-  }, [submissions]);
+  }, [portfolios, quotaAmount]);
 
   const categoryCounts = useMemo(() => {
     const counts: Record<EquipmentCategory, number> = {
       notebook: 0,
       desktop: 0,
       tablet: 0,
+      periferico_desktop: 0,
       nao_permitido: 0,
     };
     for (const s of submissions) {
@@ -143,10 +193,17 @@ export function DashboardView({
     }));
   }, [submissions]);
 
-  const latestIrregular = useMemo(
-    () => submissions.filter((s) => s.status === 'irregular' || s.status === 'recurso').slice(0, 5),
-    [submissions]
-  );
+  const latestIrregular = useMemo(() => {
+    const items: Submission[] = [];
+    for (const p of portfolios.values()) {
+      for (const entry of p.perSubmission) {
+        if (entry.effectiveStatus === 'irregular' || entry.effectiveStatus === 'recurso') {
+          items.push(entry.submission);
+        }
+      }
+    }
+    return items.slice(0, 5);
+  }, [portfolios]);
 
   return (
     <div className="space-y-8">
@@ -155,7 +212,7 @@ export function DashboardView({
         <div>
           <h2 className="text-xl font-bold text-slate-900">Visão geral em tempo real</h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Taxa de adesão atual: <span className="font-mono font-semibold text-slate-700">{metrics.adherencePct}%</span> dos servidores cadastrados · Decreto nº 50.585/2026
+            Taxa de adesão atual: <span className="font-mono font-semibold text-slate-700">{metrics.adherencePct}%</span> dos servidores ({metrics.totalInvoices} NF-e(s) recebida(s)) · Decreto nº 50.585/2026
           </p>
         </div>
         <div className="flex items-center gap-2.5">
@@ -301,7 +358,7 @@ export function DashboardView({
               >
                 <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" horizontal={false} />
                 <XAxis type="number" allowDecimals={false} tick={{ fontSize: 11, fill: '#475569' }} />
-                <YAxis dataKey="name" type="category" width={92} tick={{ fontSize: 12, fill: '#334155' }} />
+                <YAxis dataKey="name" type="category" width={128} tick={{ fontSize: 11, fill: '#334155' }} />
                 <Tooltip
                   contentStyle={{ borderRadius: 8, border: '1px solid #e2e8f0', fontSize: 12 }}
                 />

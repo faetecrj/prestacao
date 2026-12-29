@@ -24,10 +24,12 @@ import {
   CATEGORY_LABELS,
   STATUS_LABELS,
   computeSubmissionEndDate,
+  computeUserPortfolioSummary,
   formatBRL,
   formatCpf,
   formatDateBR,
   formatDateTimeBR,
+  isPeripheralEligibleWithDesktop,
   safeExternalUrl,
   type AiAnalysisResult,
   type AuthorizedModel,
@@ -87,7 +89,17 @@ export function SubmissionWizard({
   onRefreshUser,
   onNotifyToast,
 }: Props) {
-  const latestSubmission = ownSubmissions[0] ?? null;
+  const [selectedSubId, setSelectedSubId] = useState<string | null>(null);
+  const [addingAnother, setAddingAnother] = useState(false);
+
+  const portfolio = computeUserPortfolioSummary(ownSubmissions, settings.quotaAmount);
+  const latestSubmission =
+    (selectedSubId ? ownSubmissions.find((s) => s.id === selectedSubId) : null) ??
+    ownSubmissions[0] ??
+    null;
+  const activeBreakdown = latestSubmission
+    ? portfolio.perSubmission.find((p) => p.submission.id === latestSubmission.id) ?? null
+    : null;
   const submissionEndDate = computeSubmissionEndDate(
     settings.submissionStartDate,
     settings.submissionDeadlineDays
@@ -185,6 +197,8 @@ export function SubmissionWizard({
           quotaAmount: settings.quotaAmount,
           tabletMinRamGb: settings.tabletMinRamGb,
           authorizedModels: activeCatalogPayload,
+          hasExistingDesktop: portfolio.hasDesktop,
+          existingEligibleAmount: portfolio.eligibleAmount,
         }),
       });
 
@@ -201,16 +215,19 @@ export function SubmissionWizard({
       setFileHash(hash);
       setPendingInvoiceFile(file);
 
-      // Verify duplicate key immediately
+      // Verify duplicate key immediately (blocks same NF-e even for same user on new upload)
       const dup = await checkDuplicateInvoice(
         ai.invoiceAccessKey,
         ai.issuerCnpj,
         ai.invoiceNumber,
-        user.uid
+        user.uid,
+        showAppealForm ? latestSubmission?.id : undefined
       );
       if (dup.duplicate) {
         setDuplicateWarning(
-          'Atenção: esta Nota Fiscal já consta registrada em outra prestação de contas (Art. 6º § 6º). O envio será bloqueado.'
+          dup.sameUserDuplicate
+            ? 'Atenção: você já enviou esta mesma Nota Fiscal em outra prestação. Envie uma NF-e diferente para somar o valor.'
+            : 'Atenção: esta Nota Fiscal já consta registrada em outra prestação de contas (Art. 6º § 6º). O envio será bloqueado.'
         );
       }
 
@@ -338,7 +355,7 @@ export function SubmissionWizard({
       }
 
       setUploadStatusMsg('Registrando protocolo no sistema...');
-      await createSubmission({
+      const created = await createSubmission({
         user,
         cpf,
         matricula,
@@ -354,16 +371,19 @@ export function SubmissionWizard({
         driveFileUrl,
         driveFileMimeType,
         driveFiles,
+        existingSubmissions: ownSubmissions,
       });
       onNotifyToast(
         driveFileId
-          ? 'Prestação enviada e NF-e salva na sua pasta do Google Drive!'
+          ? 'Nota Fiscal enviada, somada ao seu processo e salva no Google Drive!'
           : driveErrorOccurred
-            ? 'Prestação gravada no sistema! O arquivo não pôde ser salvo no Google Drive agora e pode ser reenviado depois.'
-            : 'Prestação de contas enviada com sucesso!',
+            ? 'Nota Fiscal gravada no sistema! O arquivo não pôde ser salvo no Google Drive agora e pode ser reenviado depois.'
+            : 'Nota Fiscal enviada e contabilizada com sucesso!',
         'success'
       );
       onRefreshUser();
+      setSelectedSubId(created.id);
+      setAddingAnother(false);
       setAnalysis(null);
       setItems([]);
       setPreviewThumb('');
@@ -590,14 +610,24 @@ export function SubmissionWizard({
     if (!latestSubmission) return;
     setDeletingSub(true);
     try {
-      await deleteSubmissionAndReset(user, latestSubmission, settings, deleteReason);
+      await deleteSubmissionAndReset(
+        user,
+        latestSubmission,
+        settings,
+        deleteReason,
+        ownSubmissions
+      );
       onNotifyToast(
-        'Prestação excluída com sucesso! Agora você já pode enviar uma nova Nota Fiscal.',
+        ownSubmissions.length > 1
+          ? 'Nota Fiscal excluída com sucesso! Os totais consolidados foram recalculados.'
+          : 'Prestação excluída com sucesso! Agora você já pode enviar uma nova Nota Fiscal.',
         'success'
       );
       setShowDeleteModal(false);
       setDeleteReason('');
       setShowAppealForm(false);
+      setAddingAnother(false);
+      setSelectedSubId(null);
       setAnalysis(null);
       setItems([]);
       setPreviewThumb('');
@@ -612,22 +642,69 @@ export function SubmissionWizard({
     }
   };
 
-  const eligibleSum = computeEligibleAmountWithTaxes(items, Number(analysis?.totalAmount) || 0);
-  const reimbursedPreview = Math.min(eligibleSum, settings.quotaAmount);
+  const previewHasDesktop = items.some((i) => i.category === 'desktop' && i.eligible);
+  const previewDesktopSatisfied = previewHasDesktop || portfolio.hasDesktop;
+  const eligibleSum = computeEligibleAmountWithTaxes(
+    items,
+    Number(analysis?.totalAmount) || 0,
+    previewDesktopSatisfied
+  );
+  const hasPreviewPendingPeripheral =
+    !previewDesktopSatisfied && items.some(isPeripheralEligibleWithDesktop);
+  const hasPreviewUnlockedPeripheral =
+    previewDesktopSatisfied && items.some(isPeripheralEligibleWithDesktop);
+  const willUnlockPreviousPeripherals =
+    previewHasDesktop && !portfolio.hasDesktop && portfolio.hasBlockedPeripherals;
+
+  const projectedPreviousEligible = willUnlockPreviousPeripherals
+    ? computeUserPortfolioSummary(
+        [
+          ...ownSubmissions,
+          {
+            ...(ownSubmissions[0] || {}),
+            id: '__preview_desktop__',
+            totalAmount: Number(analysis?.totalAmount) || 0,
+            items,
+          } as Submission,
+        ],
+        settings.quotaAmount
+      ).eligibleAmount - eligibleSum
+    : portfolio.eligibleAmount;
+
+  const combinedEligiblePreview = Number((projectedPreviousEligible + eligibleSum).toFixed(2));
+  const reimbursedPreview = Math.min(combinedEligiblePreview, settings.quotaAmount);
   const refundPreview = Math.max(0, settings.quotaAmount - reimbursedPreview);
-  const excessPreview = Math.max(0, eligibleSum - settings.quotaAmount);
+  const excessPreview = Math.max(0, combinedEligiblePreview - settings.quotaAmount);
   const effectivePreviewStatus: 'regular' | 'em_analise' | 'irregular' = (() => {
     if (!analysis) return 'em_analise';
-    const hasEligible = items.some((i) => i.eligible && i.category !== 'nao_permitido');
-    const hasDisqualified = items.some((i) => i.category !== 'nao_permitido' && !i.eligible);
+    const hasEligible = items.some((i) => {
+      if (i.category === 'nao_permitido') return false;
+      if (i.category === 'periferico_desktop') {
+        return previewDesktopSatisfied && isPeripheralEligibleWithDesktop(i);
+      }
+      return Boolean(i.eligible);
+    });
+    const hasDisqualified = items.some(
+      (i) => i.category !== 'nao_permitido' && !i.eligible && !i.peripheralPendingDesktop
+    );
     const hasRuleFailure = (analysis.checkedRules || []).some((r) => r.status === 'falha');
+    if (
+      hasPreviewPendingPeripheral &&
+      !hasEligible &&
+      analysis.issues.length === 0 &&
+      !hasRuleFailure
+    ) {
+      return 'em_analise';
+    }
     if (
       analysis.issues.length === 0 &&
       hasEligible &&
       !hasDisqualified &&
       !hasRuleFailure &&
       (analysis.recommendedStatus === 'regular' ||
-        (eligibleSum > settings.quotaAmount && analysis.recommendedStatus !== 'irregular'))
+        hasPreviewUnlockedPeripheral ||
+        (combinedEligiblePreview > settings.quotaAmount &&
+          analysis.recommendedStatus !== 'irregular'))
     ) {
       return 'regular';
     }
@@ -687,8 +764,152 @@ export function SubmissionWizard({
       )}
 
       {/* Existing Submission Summary View */}
-      {latestSubmission && !showAppealForm ? (
+      {latestSubmission && !showAppealForm && !addingAnother ? (
         <div className="space-y-6">
+          {/* Consolidated Portfolio Summary (supports multiple invoices summed + desktop rule) */}
+          <section className="no-print bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-6 py-4 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="text-xs text-slate-500">
+                  Resumo consolidado · {portfolio.submissionCount}{' '}
+                  {portfolio.submissionCount === 1 ? 'Nota Fiscal enviada' : 'Notas Fiscais enviadas'}
+                </p>
+                <h2 className="text-base font-bold text-slate-900 mt-0.5">
+                  Situação geral:{' '}
+                  <span className={statusTone(portfolio.combinedStatus === 'nao_enviado' ? 'pendente' : portfolio.combinedStatus)}>
+                    {STATUS_LABELS[portfolio.combinedStatus]}
+                  </span>
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const baseCpf = latestSubmission.userCpf || user.cpf || cpf;
+                  const baseMatricula = latestSubmission.userMatricula || user.matricula || matricula;
+                  setCpf(baseCpf);
+                  setMatricula(baseMatricula);
+                  setAcceptedChecks([true, true, true, true]);
+                  setAnalysis(null);
+                  setItems([]);
+                  setPreviewThumb('');
+                  setPendingInvoiceFile(null);
+                  setAnalyzeError(null);
+                  setDuplicateWarning(null);
+                  setShowAppealForm(false);
+                  setAddingAnother(true);
+                  setStep(baseCpf.replace(/\D/g, '').length === 11 ? 2 : 1);
+                }}
+                className="inline-flex items-center gap-2 px-4 py-2 bg-faetec-700 text-white text-xs font-semibold rounded-lg hover:bg-faetec-800 cursor-pointer whitespace-nowrap"
+              >
+                <Upload className="w-4 h-4" />
+                <span>Adicionar outra Nota Fiscal</span>
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-slate-200">
+              <div className="p-4">
+                <p className="text-xs text-slate-500">Total nas NF-es</p>
+                <p className="text-base font-bold font-mono tabular-nums text-slate-900 mt-0.5">
+                  {formatBRL(portfolio.totalInvoicesAmount)}
+                </p>
+              </div>
+              <div className="p-4">
+                <p className="text-xs text-slate-500">Elegível somado (c/ impostos)</p>
+                <p className="text-base font-bold font-mono tabular-nums text-faetec-700 mt-0.5">
+                  {formatBRL(portfolio.eligibleAmount)}
+                </p>
+              </div>
+              <div className="p-4">
+                <p className="text-xs text-slate-500">Compensado pela cota</p>
+                <p className="text-base font-bold font-mono tabular-nums text-green-700 mt-0.5">
+                  {formatBRL(portfolio.reimbursementAmount)}
+                </p>
+              </div>
+              <div className="p-4">
+                <p className="text-xs text-slate-500">
+                  {portfolio.excessAmount > 0 ? 'Excedente (servidor)' : 'Diferença a restituir'}
+                </p>
+                <p
+                  className={`text-base font-bold font-mono tabular-nums mt-0.5 ${
+                    portfolio.excessAmount > 0
+                      ? 'text-slate-700'
+                      : portfolio.refundDue > 0
+                        ? 'text-red-700'
+                        : 'text-green-700'
+                  }`}
+                >
+                  {formatBRL(portfolio.excessAmount > 0 ? portfolio.excessAmount : portfolio.refundDue)}
+                </p>
+              </div>
+            </div>
+
+            {portfolio.hasBlockedPeripherals && !portfolio.hasDesktop && (
+              <div className="px-6 py-3 bg-amber-50 border-t border-amber-200 flex items-start gap-2.5 text-xs text-amber-900">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <span>
+                  <strong>Desktop obrigatório para periféricos:</strong> identificamos periférico(s) elegível(is) (ex.: monitor, teclado, mouse), mas eles <strong>não são elegíveis sozinhos</strong>. Clique em &ldquo;Adicionar outra Nota Fiscal&rdquo; e envie a NF-e de um computador <strong>Desktop</strong> para liberar e somar o valor.
+                </span>
+              </div>
+            )}
+
+            {portfolio.hasAnyPeripherals && portfolio.hasDesktop && (
+              <div className="px-6 py-3 bg-green-50 border-t border-green-200 flex items-start gap-2.5 text-xs text-green-900">
+                <CheckCircle2 className="w-4 h-4 text-green-600 shrink-0 mt-0.5" />
+                <span>
+                  <strong>Periféricos liberados:</strong> computador Desktop identificado! Os periféricos elegíveis foram liberados e somados automaticamente ao valor da sua prestação.
+                </span>
+              </div>
+            )}
+
+            {ownSubmissions.length > 1 && (
+              <div className="border-t border-slate-200 divide-y divide-slate-100">
+                {portfolio.perSubmission.map((entry) => {
+                  const isSelected = entry.submission.id === latestSubmission.id;
+                  return (
+                    <button
+                      key={entry.submission.id}
+                      type="button"
+                      onClick={() => setSelectedSubId(entry.submission.id)}
+                      className={`w-full px-6 py-3 flex flex-wrap items-center justify-between gap-3 text-left text-xs transition-colors cursor-pointer ${
+                        isSelected ? 'bg-faetec-50/70' : 'hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <span className="font-mono font-semibold text-slate-900">
+                          {entry.submission.protocol}
+                        </span>
+                        <span className="text-slate-500 ml-2">
+                          NF-e {entry.submission.invoiceNumber} · {formatDateBR(entry.submission.issueDate)}
+                        </span>
+                        {entry.hasDesktop && (
+                          <span className="ml-2 text-faetec-700 font-semibold">· Desktop</span>
+                        )}
+                        {entry.hasBlockedPeripherals && (
+                          <span className="ml-2 text-amber-700 font-semibold">
+                            · Aguardando Desktop
+                          </span>
+                        )}
+                        {entry.hasUnlockedPeripherals && (
+                          <span className="ml-2 text-green-700 font-semibold">
+                            · Periféricos somados
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-4 shrink-0">
+                        <span className="font-mono tabular-nums text-slate-600">
+                          Elegível: <strong className="text-slate-900">{formatBRL(entry.effectiveEligibleAmount)}</strong>
+                        </span>
+                        <span className={`font-semibold ${statusTone(entry.effectiveStatus)}`}>
+                          {STATUS_LABELS[entry.effectiveStatus]}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
           <section className="bg-white border border-slate-200 rounded-xl overflow-hidden print-card">
             {/* Print-only Official Header */}
             <div className="hidden print:flex print:items-center print:gap-4 px-6 py-4 bg-faetec-700 text-white border-b border-faetec-800">
@@ -720,8 +941,8 @@ export function SubmissionWizard({
                 </p>
                 <h2 className="text-xl font-bold text-slate-900 mt-1">
                   Situação:{' '}
-                  <span className={statusTone(latestSubmission.status)}>
-                    {STATUS_LABELS[latestSubmission.status]}
+                  <span className={statusTone(activeBreakdown?.effectiveStatus ?? latestSubmission.status)}>
+                    {STATUS_LABELS[activeBreakdown?.effectiveStatus ?? latestSubmission.status]}
                   </span>
                 </h2>
               </div>
@@ -838,19 +1059,15 @@ export function SubmissionWizard({
                 </p>
               </div>
               <div className="p-5">
-                <p className="text-xs text-slate-500">Valor atestado</p>
+                <p className="text-xs text-slate-500">Elegível desta NF-e</p>
                 <p className="text-lg font-bold font-mono tabular-nums text-slate-900 mt-1">
-                  {formatBRL(latestSubmission.reimbursementAmount)}
+                  {formatBRL(activeBreakdown?.effectiveEligibleAmount ?? latestSubmission.eligibleAmount)}
                 </p>
               </div>
               <div className="p-5">
-                <p className="text-xs text-slate-500">Diferença a restituir</p>
-                <p
-                  className={`text-lg font-bold font-mono tabular-nums mt-1 ${
-                    latestSubmission.refundDue > 0 ? 'text-red-700' : 'text-green-700'
-                  }`}
-                >
-                  {formatBRL(latestSubmission.refundDue)}
+                <p className="text-xs text-slate-500">Compensado (total geral)</p>
+                <p className="text-lg font-bold font-mono tabular-nums text-faetec-700 mt-1">
+                  {formatBRL(portfolio.reimbursementAmount)}
                 </p>
               </div>
               <div className="p-5">
@@ -951,7 +1168,21 @@ export function SubmissionWizard({
                             {formatBRL(it.totalPrice)}
                           </td>
                           <td className="px-4 py-3 whitespace-nowrap">
-                            {it.eligible ? (
+                            {it.category === 'periferico_desktop' ? (
+                              portfolio.hasDesktop && isPeripheralEligibleWithDesktop(it) ? (
+                                <span className="inline-flex items-center gap-1 text-xs font-medium text-green-700">
+                                  <CheckCircle2 className="w-3.5 h-3.5" /> Liberado com Desktop
+                                </span>
+                              ) : it.peripheralPendingDesktop ? (
+                                <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-700">
+                                  <AlertTriangle className="w-3.5 h-3.5" /> Aguardando Desktop
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 text-xs font-medium text-red-700">
+                                  <XCircle className="w-3.5 h-3.5" /> Irregular
+                                </span>
+                              )
+                            ) : it.eligible ? (
                               <span className="inline-flex items-center gap-1 text-xs font-medium text-green-700">
                                 <CheckCircle2 className="w-3.5 h-3.5" /> Elegível
                               </span>
@@ -1156,20 +1387,27 @@ export function SubmissionWizard({
               <h2 className="text-xl font-bold text-slate-900">
                 {showAppealForm
                   ? `Recurso / Complementação — ${latestSubmission?.protocol ?? ''}`
-                  : 'Nova Prestação de Contas'}
+                  : addingAnother
+                    ? 'Adicionar outra Nota Fiscal'
+                    : 'Nova Prestação de Contas'}
               </h2>
               <p className="text-xs text-slate-500 mt-1">
-                Cota de {formatBRL(settings.quotaAmount)} · Despesas elegíveis a partir de{' '}
-                {formatDateBR(settings.eligibleStartDate)} até {formatDateBR(submissionEndDate)}
+                Cota de {formatBRL(settings.quotaAmount)} · Você pode enviar mais de uma NF-e (periféricos exigem computador Desktop) · Prazo até {formatDateBR(submissionEndDate)}
               </p>
             </div>
-            {showAppealForm && (
+            {(showAppealForm || addingAnother) && (
               <button
                 type="button"
-                onClick={() => setShowAppealForm(false)}
+                onClick={() => {
+                  setShowAppealForm(false);
+                  setAddingAnother(false);
+                  setAnalysis(null);
+                  setItems([]);
+                  setPendingInvoiceFile(null);
+                }}
                 className="text-sm font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
               >
-                Voltar ao protocolo
+                Voltar às minhas notas
               </button>
             )}
           </div>
@@ -1543,15 +1781,22 @@ export function SubmissionWizard({
                 {/* Financial Balance */}
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 border-y border-slate-200 py-4">
                   <div>
-                    <p className="text-xs text-slate-500">Total elegível (c/ impostos)</p>
+                    <p className="text-xs text-slate-500">Elegível nesta NF-e</p>
                     <p className="text-base font-bold font-mono tabular-nums text-slate-900">
                       {formatBRL(eligibleSum)}
                     </p>
+                    {ownSubmissions.length > 0 && (
+                      <p className="text-[11px] text-slate-500 mt-0.5">
+                        Anterior: {formatBRL(projectedPreviousEligible)}
+                      </p>
+                    )}
                   </div>
                   <div>
-                    <p className="text-xs text-slate-500">Compensado pela cota</p>
+                    <p className="text-xs text-slate-500">
+                      {ownSubmissions.length > 0 ? 'Total somado (c/ impostos)' : 'Compensado pela cota'}
+                    </p>
                     <p className="text-base font-bold font-mono tabular-nums text-faetec-700">
-                      {formatBRL(reimbursedPreview)}
+                      {formatBRL(ownSubmissions.length > 0 ? combinedEligiblePreview : reimbursedPreview)}
                     </p>
                   </div>
                   <div>
@@ -1571,6 +1816,24 @@ export function SubmissionWizard({
                     </p>
                   </div>
                 </div>
+
+                {hasPreviewPendingPeripheral && (
+                  <div className="p-4 rounded-lg border border-amber-200 bg-amber-50 text-xs text-amber-900 flex items-start gap-2.5">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <span>
+                      Esta NF-e contém periférico(s) de desktop elegível(is), mas <strong>não há computador Desktop</strong> registrado nesta nota nem em envios anteriores. Você pode gravá-la agora (ficará com valor elegível R$ 0,00 aguardando Desktop) e enviar a NF-e do Desktop em seguida para liberar e somar o valor.
+                    </span>
+                  </div>
+                )}
+
+                {willUnlockPreviousPeripherals && (
+                  <div className="p-4 rounded-lg border border-green-200 bg-green-50 text-xs text-green-900 flex items-start gap-2.5">
+                    <CheckCircle2 className="w-4 h-4 text-green-600 shrink-0 mt-0.5" />
+                    <span>
+                      <strong>Desktop identificado!</strong> Ao confirmar este envio, seus periféricos elegíveis enviados anteriormente serão <strong>liberados e somados automaticamente</strong> (total projetado: {formatBRL(combinedEligiblePreview)}).
+                    </span>
+                  </div>
+                )}
 
                 {/* Newly Authorized Models Notice */}
                 {analysis.newlyAuthorizedModels && analysis.newlyAuthorizedModels.length > 0 && (
@@ -1651,10 +1914,26 @@ export function SubmissionWizard({
                             </p>
                             <p
                               className={`font-semibold mt-0.5 ${
-                                it.eligible ? 'text-green-700' : 'text-red-700'
+                                it.category === 'periferico_desktop'
+                                  ? previewDesktopSatisfied && isPeripheralEligibleWithDesktop(it)
+                                    ? 'text-green-700'
+                                    : it.peripheralPendingDesktop
+                                      ? 'text-amber-700'
+                                      : 'text-red-700'
+                                  : it.eligible
+                                    ? 'text-green-700'
+                                    : 'text-red-700'
                               }`}
                             >
-                              {it.eligible ? 'Elegível' : 'Irregular'}
+                              {it.category === 'periferico_desktop'
+                                ? previewDesktopSatisfied && isPeripheralEligibleWithDesktop(it)
+                                  ? 'Elegível (com Desktop)'
+                                  : it.peripheralPendingDesktop
+                                    ? 'Aguardando Desktop'
+                                    : 'Irregular'
+                                : it.eligible
+                                  ? 'Elegível'
+                                  : 'Irregular'}
                             </p>
                           </div>
                         </div>

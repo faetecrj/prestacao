@@ -17,12 +17,15 @@ import {
 import {
   CATEGORY_LABELS,
   STATUS_LABELS,
+  computeUserPortfolioSummary,
   formatBRL,
   formatDateBR,
   formatDateTimeBR,
+  isPeripheralEligibleWithDesktop,
   safeExternalUrl,
   type DecreeSettings,
   type Submission,
+  type SubmissionPortfolioBreakdown,
   type SubmissionStatus,
   type UserProfile,
 } from '../types';
@@ -67,15 +70,37 @@ export function SubmissionsReviewView({
 
   const isAdminMaster = actor.role === 'admin_master';
 
+  const portfolioMeta = useMemo(() => {
+    const grouped = new Map<string, Submission[]>();
+    for (const s of submissions) {
+      const list = grouped.get(s.userId) || [];
+      list.push(s);
+      grouped.set(s.userId, list);
+    }
+    const bySubId = new Map<string, SubmissionPortfolioBreakdown>();
+    const hasDesktopByUser = new Map<string, boolean>();
+    const countByUser = new Map<string, number>();
+    for (const [uid, list] of grouped.entries()) {
+      const summary = computeUserPortfolioSummary(list, settings.quotaAmount);
+      hasDesktopByUser.set(uid, summary.hasDesktop);
+      countByUser.set(uid, list.length);
+      for (const entry of summary.perSubmission) {
+        bySubId.set(entry.submission.id, entry);
+      }
+    }
+    return { bySubId, hasDesktopByUser, countByUser };
+  }, [submissions, settings.quotaAmount]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return submissions.filter((s) => {
+      const effStatus = portfolioMeta.bySubId.get(s.id)?.effectiveStatus ?? s.status;
       if (mode === 'irregulares') {
-        if (s.status !== 'irregular' && s.status !== 'recurso') return false;
+        if (effStatus !== 'irregular' && effStatus !== 'recurso') return false;
       } else if (statusFilter !== 'all') {
         if (statusFilter === 'irregular_group') {
-          if (s.status !== 'irregular' && s.status !== 'recurso') return false;
-        } else if (s.status !== statusFilter) {
+          if (effStatus !== 'irregular' && effStatus !== 'recurso') return false;
+        } else if (effStatus !== statusFilter) {
           return false;
         }
       }
@@ -88,7 +113,7 @@ export function SubmissionsReviewView({
         s.domainUnit.toLowerCase().includes(q)
       );
     });
-  }, [submissions, mode, statusFilter, search]);
+  }, [submissions, mode, statusFilter, search, portfolioMeta]);
 
   const handleConfirmOverride = async () => {
     if (!overrideTarget) return;
@@ -123,9 +148,13 @@ export function SubmissionsReviewView({
     if (!deleteTarget) return;
     setDeleting(true);
     try {
-      await deleteSubmissionAndReset(actor, deleteTarget, settings, deleteReason);
+      const userSubs = submissions.filter((s) => s.userId === deleteTarget.userId);
+      const remainingCount = userSubs.filter((s) => s.id !== deleteTarget.id).length;
+      await deleteSubmissionAndReset(actor, deleteTarget, settings, deleteReason, userSubs);
       onNotifyToast(
-        `Prestação ${deleteTarget.protocol} excluída. O servidor já pode enviar uma nova NF-e.`,
+        remainingCount > 0
+          ? `Prestação ${deleteTarget.protocol} excluída. O saldo consolidado do servidor foi recalculado com as ${remainingCount} NF-e(s) restante(s).`
+          : `Prestação ${deleteTarget.protocol} excluída. O servidor já pode enviar uma nova NF-e.`,
         'success'
       );
       setDeleteTarget(null);
@@ -256,10 +285,19 @@ export function SubmissionsReviewView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filtered.map((sub) => (
+                {filtered.map((sub) => {
+                  const breakdown = portfolioMeta.bySubId.get(sub.id);
+                  const effStatus = breakdown?.effectiveStatus ?? sub.status;
+                  const userInvCount = portfolioMeta.countByUser.get(sub.userId) ?? 1;
+                  return (
                   <tr key={sub.id} className="hover:bg-slate-50/70">
                     <td className="px-4 py-3 font-mono text-xs font-semibold text-slate-900 whitespace-nowrap">
                       {sub.protocol}
+                      {userInvCount > 1 && (
+                        <span className="block font-sans text-[10px] font-medium text-faetec-700">
+                          {userInvCount} NF-es no processo
+                        </span>
+                      )}
                     </td>
                     <td className="px-4 py-3 min-w-[200px]">
                       <p className="font-semibold text-slate-900 leading-tight">{sub.userName}</p>
@@ -275,9 +313,19 @@ export function SubmissionsReviewView({
                       {formatBRL(sub.totalAmount)}
                     </td>
                     <td className="px-4 py-3 whitespace-nowrap">
-                      <span className={`text-xs font-semibold ${statusTextClass(sub.status)}`}>
-                        {STATUS_LABELS[sub.status]}
+                      <span className={`text-xs font-semibold ${statusTextClass(effStatus)}`}>
+                        {STATUS_LABELS[effStatus]}
                       </span>
+                      {breakdown?.hasBlockedPeripherals && (
+                        <span className="block text-[10px] font-medium text-amber-700">
+                          Aguardando Desktop
+                        </span>
+                      )}
+                      {breakdown?.hasUnlockedPeripherals && (
+                        <span className="block text-[10px] font-medium text-green-700">
+                          Periférico c/ Desktop
+                        </span>
+                      )}
                       {sub.notifiedCount > 0 && (
                         <span className="block text-[11px] text-slate-500">
                           Avisado {sub.notifiedCount}×
@@ -287,7 +335,11 @@ export function SubmissionsReviewView({
                     <td className="px-4 py-3 text-xs text-slate-600 max-w-xs truncate">
                       {sub.manualOverride
                         ? `Regularizado: ${sub.overrideReason}`
-                        : sub.aiAnalysis.issues[0] || sub.aiAnalysis.summary}
+                        : breakdown?.hasBlockedPeripherals
+                          ? 'Periférico aguardando NF-e de Desktop elegível.'
+                          : breakdown?.hasUnlockedPeripherals && effStatus === 'regular'
+                            ? 'Periférico liberado pela NF-e de Desktop.'
+                            : sub.aiAnalysis.issues[0] || sub.aiAnalysis.summary}
                     </td>
                     <td className="px-4 py-3 whitespace-nowrap text-right">
                       <div className="inline-flex items-center gap-1.5">
@@ -340,7 +392,8 @@ export function SubmissionsReviewView({
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -527,6 +580,25 @@ export function SubmissionsReviewView({
                           {it.datasheetSpecs || it.detectedSpecs || 'Sem especificações extras'}
                         </p>
                         <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                          {it.category === 'periferico_desktop' && (
+                            <span
+                              className={`font-semibold ${
+                                portfolioMeta.hasDesktopByUser.get(selectedSub.userId) &&
+                                isPeripheralEligibleWithDesktop(it)
+                                  ? 'text-green-700'
+                                  : it.peripheralPendingDesktop
+                                    ? 'text-amber-700'
+                                    : 'text-red-700'
+                              }`}
+                            >
+                              {portfolioMeta.hasDesktopByUser.get(selectedSub.userId) &&
+                              isPeripheralEligibleWithDesktop(it)
+                                ? 'Elegível (liberado com Desktop)'
+                                : it.peripheralPendingDesktop
+                                  ? 'Aguardando NF-e de Desktop'
+                                  : 'Irregular'}
+                            </span>
+                          )}
                           {it.approvedByCatalog && (
                             <span className="font-semibold text-faetec-700">
                               Aprovado pela lista de autorizados

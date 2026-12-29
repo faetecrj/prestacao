@@ -14,7 +14,12 @@ export type SubmissionStatus =
 
 export type UserSubmissionStatus = 'nao_enviado' | SubmissionStatus;
 
-export type EquipmentCategory = 'notebook' | 'desktop' | 'tablet' | 'nao_permitido';
+export type EquipmentCategory =
+  | 'notebook'
+  | 'desktop'
+  | 'tablet'
+  | 'periferico_desktop'
+  | 'nao_permitido';
 
 export type NotificationType =
   | 'irregularidade'
@@ -68,6 +73,7 @@ export interface InvoiceItem {
   datasheetUrl?: string;
   datasheetSpecs?: string;
   newlyApprovedForCatalog?: boolean;
+  peripheralPendingDesktop?: boolean;
 }
 
 export interface CheckedRule {
@@ -288,6 +294,7 @@ export const CATEGORY_LABELS: Record<EquipmentCategory, string> = {
   notebook: 'Notebook',
   desktop: 'Desktop',
   tablet: 'Tablet',
+  periferico_desktop: 'Periférico de Desktop',
   nao_permitido: 'Não permitido',
 };
 
@@ -410,4 +417,199 @@ export function safeExternalUrl(url: string | null | undefined): string | null {
     return null;
   }
 }
+
+export function isPeripheralEligibleWithDesktop(item: InvoiceItem): boolean {
+  if (item.category !== 'periferico_desktop') return false;
+  return Boolean(item.eligible || item.peripheralPendingDesktop);
+}
+
+export function computeInvoiceEligibleWithTaxes(
+  items: InvoiceItem[],
+  invoiceTotalAmount: number,
+  allowPeripherals: boolean
+): number {
+  const totalInv = Math.max(0, Number(invoiceTotalAmount) || 0);
+  const isItemCounted = (i: InvoiceItem) => {
+    if (i.category === 'nao_permitido') return false;
+    if (i.category === 'periferico_desktop') {
+      return allowPeripherals && isPeripheralEligibleWithDesktop(i);
+    }
+    return Boolean(i.eligible);
+  };
+
+  const eligibleItems = items.filter(isItemCounted);
+  const eligibleSum = eligibleItems.reduce((sum, i) => sum + (Number(i.totalPrice) || 0), 0);
+  const allItemsSum = items.reduce((sum, i) => sum + (Number(i.totalPrice) || 0), 0);
+  const hasDisallowed = items.some((i) => !isItemCounted(i));
+
+  if (eligibleItems.length === 0) return 0;
+  // When all items are eligible, never drop ICMS/IPI/ST/taxes included in the NF-e total
+  if (!hasDisallowed && totalInv > eligibleSum) {
+    return totalInv;
+  }
+  // When mixed with non-eligible items, proportionally keep taxes on eligible items
+  if (totalInv > allItemsSum && allItemsSum > 0) {
+    const taxDelta = totalInv - allItemsSum;
+    return Number((eligibleSum + taxDelta * (eligibleSum / allItemsSum)).toFixed(2));
+  }
+  return Number(eligibleSum.toFixed(2));
+}
+
+export interface SubmissionPortfolioBreakdown {
+  submission: Submission;
+  effectiveEligibleAmount: number;
+  effectiveStatus: SubmissionStatus;
+  hasUnlockedPeripherals: boolean;
+  hasBlockedPeripherals: boolean;
+  hasDesktop: boolean;
+}
+
+export interface UserPortfolioSummary {
+  submissionCount: number;
+  hasDesktop: boolean;
+  hasPrimaryEquipment: boolean;
+  hasAnyPeripherals: boolean;
+  hasBlockedPeripherals: boolean;
+  totalInvoicesAmount: number;
+  eligibleAmount: number;
+  reimbursementAmount: number;
+  refundDue: number;
+  excessAmount: number;
+  combinedStatus: UserSubmissionStatus;
+  perSubmission: SubmissionPortfolioBreakdown[];
+}
+
+export function computeUserPortfolioSummary(
+  submissions: Submission[],
+  quotaAmount = 5000
+): UserPortfolioSummary {
+  const safeQuota = Math.min(100000, Math.max(0, Number(quotaAmount) || 5000));
+  if (!submissions || submissions.length === 0) {
+    return {
+      submissionCount: 0,
+      hasDesktop: false,
+      hasPrimaryEquipment: false,
+      hasAnyPeripherals: false,
+      hasBlockedPeripherals: false,
+      totalInvoicesAmount: 0,
+      eligibleAmount: 0,
+      reimbursementAmount: 0,
+      refundDue: safeQuota,
+      excessAmount: 0,
+      combinedStatus: 'nao_enviado',
+      perSubmission: [],
+    };
+  }
+
+  const hasDesktop = submissions.some((s) =>
+    (s.items || []).some((it) => it.category === 'desktop' && it.eligible)
+  );
+  const hasPrimaryEquipment = submissions.some((s) =>
+    (s.items || []).some(
+      (it) =>
+        (it.category === 'desktop' || it.category === 'notebook' || it.category === 'tablet') &&
+        it.eligible
+    )
+  );
+
+  let hasAnyPeripherals = false;
+  let hasBlockedPeripherals = false;
+  let totalInvoicesAmount = 0;
+  let eligibleAmount = 0;
+
+  const perSubmission: SubmissionPortfolioBreakdown[] = submissions.map((sub) => {
+    const subItems = sub.items || [];
+    const subHasDesktop = subItems.some((it) => it.category === 'desktop' && it.eligible);
+    const subHasEligiblePeripheral = subItems.some(isPeripheralEligibleWithDesktop);
+    if (subHasEligiblePeripheral) hasAnyPeripherals = true;
+
+    const hasBlocked = subHasEligiblePeripheral && !hasDesktop;
+    if (hasBlocked) hasBlockedPeripherals = true;
+
+    const hasUnlocked = subHasEligiblePeripheral && hasDesktop;
+    const effEligible = computeInvoiceEligibleWithTaxes(
+      subItems,
+      Number(sub.totalAmount) || 0,
+      hasDesktop
+    );
+
+    totalInvoicesAmount += Math.max(0, Number(sub.totalAmount) || 0);
+    eligibleAmount += effEligible;
+
+    // Effective display status for each invoice in portfolio context
+    let effStatus: SubmissionStatus = sub.status;
+    if (!sub.manualOverride) {
+      if (hasBlocked && effEligible === 0) {
+        effStatus = 'em_analise';
+      } else if (hasUnlocked && sub.status !== 'irregular' && !sub.aiAnalysis?.issues?.some((iss) => !/desktop/i.test(iss))) {
+        effStatus = 'regular';
+      }
+    }
+
+    return {
+      submission: sub,
+      effectiveEligibleAmount: effEligible,
+      effectiveStatus: effStatus,
+      hasUnlockedPeripherals: hasUnlocked,
+      hasBlockedPeripherals: hasBlocked,
+      hasDesktop: subHasDesktop,
+    };
+  });
+
+  totalInvoicesAmount = Number(totalInvoicesAmount.toFixed(2));
+  eligibleAmount = Number(eligibleAmount.toFixed(2));
+  const reimbursementAmount = Number(Math.min(eligibleAmount, safeQuota).toFixed(2));
+  const refundDue = Number(Math.max(0, safeQuota - reimbursementAmount).toFixed(2));
+  const excessAmount = Number(Math.max(0, eligibleAmount - safeQuota).toFixed(2));
+
+  const anyManualRegular = submissions.some((s) => s.manualOverride && s.status === 'regular');
+  const anyAppeal = submissions.some((s) => s.status === 'recurso');
+  const anyHardIrregular = submissions.some(
+    (s) =>
+      s.status === 'irregular' &&
+      !(
+        hasDesktop &&
+        (s.items || []).some(isPeripheralEligibleWithDesktop) &&
+        (s.aiAnalysis?.issues || []).every((iss) => /desktop|perif[eé]ric/i.test(iss))
+      )
+  );
+  const anyInReview = perSubmission.some((p) => p.effectiveStatus === 'em_analise');
+
+  let combinedStatus: UserSubmissionStatus;
+  if (anyHardIrregular) {
+    combinedStatus = 'irregular';
+  } else if (anyAppeal) {
+    combinedStatus = 'recurso';
+  } else if (hasBlockedPeripherals && !hasPrimaryEquipment) {
+    combinedStatus = 'em_analise';
+  } else if (anyManualRegular) {
+    combinedStatus = 'regular';
+  } else if (anyInReview && !hasPrimaryEquipment) {
+    combinedStatus = 'em_analise';
+  } else if (hasPrimaryEquipment && !anyInReview && eligibleAmount > 0) {
+    combinedStatus = 'regular';
+  } else if (hasPrimaryEquipment && eligibleAmount >= safeQuota) {
+    combinedStatus = 'regular';
+  } else if (anyInReview) {
+    combinedStatus = 'em_analise';
+  } else {
+    combinedStatus = submissions[0].status;
+  }
+
+  return {
+    submissionCount: submissions.length,
+    hasDesktop,
+    hasPrimaryEquipment,
+    hasAnyPeripherals,
+    hasBlockedPeripherals,
+    totalInvoicesAmount,
+    eligibleAmount,
+    reimbursementAmount,
+    refundDue,
+    excessAmount,
+    combinedStatus,
+    perSubmission,
+  };
+}
+
 

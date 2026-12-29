@@ -21,8 +21,11 @@ import {
   DEFAULT_DECREE_SETTINGS,
   OperationType,
   PERMANENT_ADMIN_EMAIL,
+  computeInvoiceEligibleWithTaxes,
   computeSubmissionEndDate,
+  computeUserPortfolioSummary,
   extractDomainUnit,
+  isPeripheralEligibleWithDesktop,
   makeModelDocId,
   normalizeModelKey,
   type AccessLog,
@@ -39,6 +42,7 @@ import {
   type SubmissionStatus,
   type UserProfile,
   type UserRole,
+  type UserSubmissionStatus,
 } from '../types';
 
 const utf8Encoder = new TextEncoder();
@@ -78,6 +82,7 @@ function sanitizeSubmissionItem(it: InvoiceItem): InvoiceItem {
     datasheetUrl: clamp(it.datasheetUrl, 500),
     datasheetSpecs: clamp(it.datasheetSpecs, 950),
     newlyApprovedForCatalog: Boolean(it.newlyApprovedForCatalog),
+    peripheralPendingDesktop: Boolean(it.peripheralPendingDesktop),
   };
 }
 
@@ -341,16 +346,23 @@ export async function checkDuplicateInvoice(
   accessKey: string,
   issuerCnpj: string,
   invoiceNumber: string,
-  currentUserId: string
-): Promise<{ duplicate: boolean; keyId: string }> {
+  currentUserId: string,
+  excludeSubmissionId?: string
+): Promise<{ duplicate: boolean; sameUserDuplicate: boolean; keyId: string }> {
   const keyId = normalizeInvoiceKey(accessKey, issuerCnpj, invoiceNumber);
-  if (!keyId) return { duplicate: false, keyId: '' };
+  if (!keyId) return { duplicate: false, sameUserDuplicate: false, keyId: '' };
   try {
     const snap = await getDoc(doc(db, 'invoice_registry', keyId));
-    if (!snap.exists()) return { duplicate: false, keyId };
-    const data = snap.data() as { ownerId?: string };
+    if (!snap.exists()) return { duplicate: false, sameUserDuplicate: false, keyId };
+    const data = snap.data() as { ownerId?: string; submissionId?: string };
+    if (excludeSubmissionId && data.submissionId === excludeSubmissionId) {
+      return { duplicate: false, sameUserDuplicate: false, keyId };
+    }
+    const isSameOwner = data.ownerId === currentUserId;
+    // Always block duplicate NF-e keys on new submissions so the same invoice is never summed twice
     return {
-      duplicate: data.ownerId !== currentUserId,
+      duplicate: true,
+      sameUserDuplicate: isSameOwner,
       keyId,
     };
   } catch (error) {
@@ -379,29 +391,17 @@ export interface CreateSubmissionPayload {
   driveFiles?: DriveFileEntry[];
   manufacturerInfo?: string;
   manufacturerDatasheetUrl?: string;
+  existingSubmissions?: Submission[];
 }
 
 export function computeEligibleAmountWithTaxes(
   items: InvoiceItem[],
-  invoiceTotalAmount: number
+  invoiceTotalAmount: number,
+  allowPeripherals?: boolean
 ): number {
-  const totalInv = Math.max(0, Number(invoiceTotalAmount) || 0);
-  const eligibleItems = items.filter((i) => i.eligible && i.category !== 'nao_permitido');
-  const eligibleSum = eligibleItems.reduce((sum, i) => sum + (Number(i.totalPrice) || 0), 0);
-  const allItemsSum = items.reduce((sum, i) => sum + (Number(i.totalPrice) || 0), 0);
-  const hasDisallowed = items.some((i) => !i.eligible || i.category === 'nao_permitido');
-
-  if (eligibleItems.length === 0) return 0;
-  // When all items are eligible, never drop ICMS/IPI/ST/taxes included in the NF-e total
-  if (!hasDisallowed && totalInv > eligibleSum) {
-    return totalInv;
-  }
-  // When mixed with non-eligible items, proportionally keep taxes on eligible items
-  if (totalInv > allItemsSum && allItemsSum > 0) {
-    const taxDelta = totalInv - allItemsSum;
-    return Number((eligibleSum + taxDelta * (eligibleSum / allItemsSum)).toFixed(2));
-  }
-  return eligibleSum;
+  const hasDesktopInInvoice = items.some((i) => i.category === 'desktop' && i.eligible);
+  const canCountPeripherals = allowPeripherals ?? hasDesktopInInvoice;
+  return computeInvoiceEligibleWithTaxes(items, invoiceTotalAmount, canCountPeripherals);
 }
 
 export async function createSubmission(payload: CreateSubmissionPayload): Promise<Submission> {
@@ -423,6 +423,7 @@ export async function createSubmission(payload: CreateSubmissionPayload): Promis
     driveFiles = [],
     manufacturerInfo = '',
     manufacturerDatasheetUrl = '',
+    existingSubmissions = [],
   } = payload;
 
   const keyId = normalizeInvoiceKey(
@@ -431,7 +432,7 @@ export async function createSubmission(payload: CreateSubmissionPayload): Promis
     analysis.invoiceNumber
   );
 
-  // Double-check duplicate NF-e
+  // Double-check duplicate NF-e (blocks both cross-user and same-user duplicate NF-e on new uploads)
   if (keyId) {
     const dup = await checkDuplicateInvoice(
       analysis.invoiceAccessKey,
@@ -441,31 +442,77 @@ export async function createSubmission(payload: CreateSubmissionPayload): Promis
     );
     if (dup.duplicate) {
       throw new Error(
-        'Esta Nota Fiscal (chave de acesso/número) já foi utilizada em outra prestação de contas (vedação do Art. 6º § 6º do Decreto nº 50.585/2026).'
+        dup.sameUserDuplicate
+          ? 'Você já enviou esta mesma Nota Fiscal em outra prestação. Envie uma NF-e diferente para somar o valor.'
+          : 'Esta Nota Fiscal (chave de acesso/número) já foi utilizada em outra prestação de contas (vedação do Art. 6º § 6º do Decreto nº 50.585/2026).'
       );
     }
   }
 
   const safeQuota = Math.min(5000, Math.max(0, Number(quotaAmount) || 5000));
-  const eligibleAmount = computeEligibleAmountWithTaxes(items, Number(analysis.totalAmount) || 0);
+  const existingHasDesktop = existingSubmissions.some((s) =>
+    (s.items || []).some((it) => it.category === 'desktop' && it.eligible)
+  );
+  const invoiceHasDesktop = items.some((i) => i.category === 'desktop' && i.eligible);
+  const desktopSatisfied = invoiceHasDesktop || existingHasDesktop;
+
+  // Normalize peripheral flags cleanly against Desktop availability
+  const reconciledItems = items.map((it) => {
+    if (it.category !== 'periferico_desktop') return it;
+    if (isPeripheralEligibleWithDesktop(it)) {
+      if (desktopSatisfied) {
+        return {
+          ...it,
+          eligible: true,
+          peripheralPendingDesktop: false,
+          issues: (it.issues || []).filter((s) => !/desktop|sozinho|isolad/i.test(s)),
+        };
+      }
+      return {
+        ...it,
+        eligible: false,
+        peripheralPendingDesktop: true,
+      };
+    }
+    return it;
+  });
+
+  const eligibleAmount = computeEligibleAmountWithTaxes(
+    reconciledItems,
+    Number(analysis.totalAmount) || 0,
+    desktopSatisfied
+  );
   const totalAmount = Math.max(Number(analysis.totalAmount) || 0, eligibleAmount);
   const reimbursementAmount = Math.min(Math.max(0, eligibleAmount), safeQuota);
   const refundDue = Math.max(0, safeQuota - reimbursementAmount);
 
-  const hasEligibleItem = items.some((i) => i.eligible && i.category !== 'nao_permitido');
-  const hasDisqualifiedEquipment = items.some((i) => i.category !== 'nao_permitido' && !i.eligible);
+  const hasEligibleItem = reconciledItems.some((i) => i.eligible && i.category !== 'nao_permitido');
+  const hasPendingPeripheral = reconciledItems.some(
+    (i) => i.category === 'periferico_desktop' && i.peripheralPendingDesktop
+  );
+  const hasDisqualifiedEquipment = reconciledItems.some(
+    (i) => i.category !== 'nao_permitido' && !i.eligible && !i.peripheralPendingDesktop
+  );
   const hasRuleFailure = (analysis.checkedRules || []).some((r) => r.status === 'falha');
+  const existingEligibleSum = computeUserPortfolioSummary(
+    existingSubmissions,
+    safeQuota
+  ).eligibleAmount;
+  const combinedEligibleSum = eligibleAmount + existingEligibleSum;
+
   const status: SubmissionStatus =
-    analysis.issues.length === 0 &&
-    hasEligibleItem &&
-    !hasDisqualifiedEquipment &&
-    !hasRuleFailure &&
-    (analysis.recommendedStatus === 'regular' ||
-      (eligibleAmount > safeQuota && analysis.recommendedStatus !== 'irregular'))
-      ? 'regular'
-      : analysis.recommendedStatus === 'em_analise'
-        ? 'em_analise'
-        : 'irregular';
+    hasPendingPeripheral && !hasEligibleItem && analysis.issues.length === 0 && !hasRuleFailure
+      ? 'em_analise'
+      : analysis.issues.length === 0 &&
+          hasEligibleItem &&
+          !hasDisqualifiedEquipment &&
+          !hasRuleFailure &&
+          (analysis.recommendedStatus === 'regular' ||
+            (combinedEligibleSum > safeQuota && analysis.recommendedStatus !== 'irregular'))
+        ? 'regular'
+        : analysis.recommendedStatus === 'em_analise'
+          ? 'em_analise'
+          : 'irregular';
 
   const nowIso = new Date().toISOString();
   const monthKey = (analysis.issueDate && /^\d{4}-\d{2}/.test(analysis.issueDate))
@@ -474,7 +521,7 @@ export async function createSubmission(payload: CreateSubmissionPayload): Promis
 
   const subId = makeSafeId('sub');
   const protocol = makeProtocol();
-  const safeItems = items.slice(0, 10).map(sanitizeSubmissionItem);
+  const safeItems = reconciledItems.slice(0, 10).map(sanitizeSubmissionItem);
 
   const docData = {
     id: subId,
@@ -641,12 +688,20 @@ export async function createSubmission(payload: CreateSubmissionPayload): Promis
     }
   }
 
-  // Step 3: Sync user profile CPF/matrícula/status
+  // Step 3: Sync user profile CPF/matrícula/status (respecting Firestore rules self-promotion guard)
+  const canSelfPromoteRegular =
+    user.submissionStatus === 'nao_enviado' || user.role === 'admin_master';
+  const nextUserStatus: UserSubmissionStatus =
+    status === 'regular' && !canSelfPromoteRegular
+      ? user.submissionStatus === 'regular'
+        ? 'regular'
+        : 'em_analise'
+      : status;
   try {
     await updateDoc(doc(db, 'users', user.uid), {
       cpf: clamp(cpf, 14),
       matricula: clamp(matricula, 40),
-      submissionStatus: status,
+      submissionStatus: nextUserStatus,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -1012,7 +1067,8 @@ export async function deleteSubmissionAndReset(
   actor: UserProfile,
   submission: Submission,
   settings: DecreeSettings,
-  reason = ''
+  reason = '',
+  remainingSubmissions: Submission[] = []
 ): Promise<void> {
   const perm = canUserDeleteSubmission(actor, submission, settings);
   if (!perm.allowed) {
@@ -1044,6 +1100,18 @@ export async function deleteSubmissionAndReset(
     }
   }
 
+  const others = remainingSubmissions.filter((s) => s.id !== submission.id);
+  let nextUserStatus: UserSubmissionStatus = 'nao_enviado';
+  if (others.length > 0) {
+    const portfolio = computeUserPortfolioSummary(others, settings.quotaAmount);
+    const computed = portfolio.combinedStatus;
+    if (computed === 'regular' && actor.role !== 'admin_master' && actor.submissionStatus !== 'nao_enviado' && actor.submissionStatus !== 'regular') {
+      nextUserStatus = 'em_analise';
+    } else {
+      nextUserStatus = computed;
+    }
+  }
+
   const path = `submissions/${submission.id}`;
   try {
     const batch = writeBatch(db);
@@ -1054,7 +1122,7 @@ export async function deleteSubmissionAndReset(
     }
 
     batch.update(doc(db, 'users', submission.userId), {
-      submissionStatus: 'nao_enviado',
+      submissionStatus: nextUserStatus,
       updatedAt: serverTimestamp(),
     });
 

@@ -5,12 +5,15 @@ import {
   CATEGORY_LABELS,
   ROLE_LABELS,
   STATUS_LABELS,
+  computeUserPortfolioSummary,
   formatBRL,
   formatDateBR,
   formatDateTimeBR,
   type AccessLog,
   type AuditLog,
   type Submission,
+  type SubmissionPortfolioBreakdown,
+  type UserPortfolioSummary,
   type UserProfile,
 } from '../types';
 
@@ -113,21 +116,50 @@ function getFileStamp(): string {
   ).padStart(2, '0')}`;
 }
 
+function buildPortfolioIndex(submissions: Submission[], quotaAmount = 5000): {
+  portfolios: Map<string, UserPortfolioSummary>;
+  bySubId: Map<string, SubmissionPortfolioBreakdown>;
+} {
+  const grouped = new Map<string, Submission[]>();
+  for (const s of submissions) {
+    const list = grouped.get(s.userId) || [];
+    list.push(s);
+    grouped.set(s.userId, list);
+  }
+  const portfolios = new Map<string, UserPortfolioSummary>();
+  const bySubId = new Map<string, SubmissionPortfolioBreakdown>();
+  for (const [uid, list] of grouped.entries()) {
+    const summary = computeUserPortfolioSummary(list, quotaAmount);
+    portfolios.set(uid, summary);
+    for (const entry of summary.perSubmission) {
+      bySubId.set(entry.submission.id, entry);
+    }
+  }
+  return { portfolios, bySubId };
+}
+
 export function exportProcessesReportExcel(bundle: ProcessesExportBundle): void {
   const wb = XLSX.utils.book_new();
+  const { portfolios, bySubId } = buildPortfolioIndex(bundle.submissions);
 
   const totalUsers = bundle.users.length;
-  const submittedCount = bundle.submissions.length;
+  const submittedCount = portfolios.size;
   const pendingCount = bundle.users.filter(
-    (u) => u.submissionStatus === 'nao_enviado' || u.submissionStatus === 'pendente'
+    (u) =>
+      !portfolios.has(u.uid) &&
+      (u.submissionStatus === 'nao_enviado' || u.submissionStatus === 'pendente')
   ).length;
-  const regularCount = bundle.submissions.filter((s) => s.status === 'regular').length;
-  const irregularCount = bundle.submissions.filter(
-    (s) => s.status === 'irregular' || s.status === 'recurso'
-  ).length;
-  const totalApproved = bundle.submissions
-    .filter((s) => s.status === 'regular')
-    .reduce((sum, s) => sum + (s.reimbursementAmount || 0), 0);
+  let regularCount = 0;
+  let irregularCount = 0;
+  let totalApproved = 0;
+  for (const p of portfolios.values()) {
+    if (p.combinedStatus === 'regular') {
+      regularCount += 1;
+      totalApproved += p.reimbursementAmount;
+    } else if (p.combinedStatus === 'irregular' || p.combinedStatus === 'recurso') {
+      irregularCount += 1;
+    }
+  }
 
   const rows: Array<Array<string | number>> = [
     ['FAETEC · COTA TECNOLÓGICA — RELATÓRIO DE PROCESSOS'],
@@ -171,6 +203,9 @@ export function exportProcessesReportExcel(bundle: ProcessesExportBundle): void 
     rows.push(['—', 'Nenhuma prestação registrada até o momento.', '', '', '', '', '', '', '', '', '']);
   } else {
     for (const s of bundle.submissions) {
+      const breakdown = bySubId.get(s.id);
+      const effStatus = breakdown?.effectiveStatus ?? s.status;
+      const effEligible = breakdown?.effectiveEligibleAmount ?? s.reimbursementAmount;
       rows.push([
         s.protocol,
         s.userName,
@@ -180,11 +215,15 @@ export function exportProcessesReportExcel(bundle: ProcessesExportBundle): void 
         s.invoiceNumber,
         formatDateBR(s.issueDate),
         Number(s.totalAmount || 0).toFixed(2),
-        Number(s.reimbursementAmount || 0).toFixed(2),
-        STATUS_LABELS[s.status],
+        Number(effEligible || 0).toFixed(2),
+        STATUS_LABELS[effStatus],
         s.manualOverride
           ? `Override: ${s.overrideReason}`
-          : s.aiAnalysis?.issues?.[0] || 'Conforme',
+          : breakdown?.hasBlockedPeripherals
+            ? 'Aguardando NF-e de Desktop elegível'
+            : breakdown?.hasUnlockedPeripherals && effStatus === 'regular'
+              ? 'Periférico liberado com Desktop'
+              : s.aiAnalysis?.issues?.[0] || 'Conforme',
       ]);
     }
   }
@@ -228,19 +267,26 @@ export async function exportProcessesReportPdf(bundle: ProcessesExportBundle): P
     18
   );
 
-  // KPIs
+  // KPIs (consolidated per user portfolio so multiple NF-es cap correctly at quota)
+  const { portfolios, bySubId } = buildPortfolioIndex(bundle.submissions);
   const totalUsers = bundle.users.length;
-  const submitted = bundle.submissions.length;
+  const submitted = portfolios.size;
   const pending = bundle.users.filter(
-    (u) => u.submissionStatus === 'nao_enviado' || u.submissionStatus === 'pendente'
+    (u) =>
+      !portfolios.has(u.uid) &&
+      (u.submissionStatus === 'nao_enviado' || u.submissionStatus === 'pendente')
   ).length;
-  const regular = bundle.submissions.filter((s) => s.status === 'regular').length;
-  const irregular = bundle.submissions.filter(
-    (s) => s.status === 'irregular' || s.status === 'recurso'
-  ).length;
-  const totalApproved = bundle.submissions
-    .filter((s) => s.status === 'regular')
-    .reduce((sum, s) => sum + (s.reimbursementAmount || 0), 0);
+  let regular = 0;
+  let irregular = 0;
+  let totalApproved = 0;
+  for (const p of portfolios.values()) {
+    if (p.combinedStatus === 'regular') {
+      regular += 1;
+      totalApproved += p.reimbursementAmount;
+    } else if (p.combinedStatus === 'irregular' || p.combinedStatus === 'recurso') {
+      irregular += 1;
+    }
+  }
 
   doc.setTextColor(15, 23, 42);
   doc.setFont('helvetica', 'bold');
@@ -294,21 +340,30 @@ export async function exportProcessesReportPdf(bundle: ProcessesExportBundle): P
       'Obs. / Erros',
     ]],
     body: bundle.submissions.length
-      ? bundle.submissions.map((s) => [
-          s.protocol,
-          s.userName,
-          s.userCpf || s.buyerCpfOnInvoice || '—',
-          s.userEmail,
-          s.domainUnit,
-          s.invoiceNumber,
-          formatDateBR(s.issueDate),
-          formatBRL(s.totalAmount),
-          formatBRL(s.reimbursementAmount),
-          STATUS_LABELS[s.status],
-          s.manualOverride
-            ? `Override: ${s.overrideReason}`.slice(0, 80)
-            : (s.aiAnalysis?.issues?.[0] || 'Conforme').slice(0, 80),
-        ])
+      ? bundle.submissions.map((s) => {
+          const breakdown = bySubId.get(s.id);
+          const effStatus = breakdown?.effectiveStatus ?? s.status;
+          const effEligible = breakdown?.effectiveEligibleAmount ?? s.reimbursementAmount;
+          return [
+            s.protocol,
+            s.userName,
+            s.userCpf || s.buyerCpfOnInvoice || '—',
+            s.userEmail,
+            s.domainUnit,
+            s.invoiceNumber,
+            formatDateBR(s.issueDate),
+            formatBRL(s.totalAmount),
+            formatBRL(effEligible),
+            STATUS_LABELS[effStatus],
+            s.manualOverride
+              ? `Override: ${s.overrideReason}`.slice(0, 80)
+              : breakdown?.hasBlockedPeripherals
+                ? 'Aguardando NF-e de Desktop elegível'
+                : breakdown?.hasUnlockedPeripherals && effStatus === 'regular'
+                  ? 'Periférico liberado com Desktop'
+                  : (s.aiAnalysis?.issues?.[0] || 'Conforme').slice(0, 80),
+          ];
+        })
       : [['—', 'Nenhuma prestação registrada até o momento.', '', '', '', '', '', '', '', '', '']],
     theme: 'striped',
     headStyles: { fillColor: [11, 78, 162], textColor: 255, fontSize: 7.5 },
@@ -696,7 +751,11 @@ function appendSubmissionDetailAndInvoicePages(
           CATEGORY_LABELS[it.category],
           `${it.datasheetSpecs || it.detectedSpecs || '—'}${it.approvedByCatalog ? ' [Aprovado lista oficial]' : it.datasheetCompliant ? ' [Datasheet conforme]' : ''}`,
           formatBRL(it.totalPrice),
-          it.eligible ? 'Elegível' : 'Irregular',
+          it.eligible
+            ? 'Elegível'
+            : it.peripheralPendingDesktop
+              ? 'Aguardando Desktop'
+              : 'Irregular',
         ])
       : [['—', '—', 'Nenhum item registrado.', '—', '—']],
     theme: 'striped',

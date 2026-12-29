@@ -222,6 +222,8 @@ const AnalyzeRequestSchema = z.object({
   quotaAmount: z.number().min(1).max(100000).optional(),
   tabletMinRamGb: z.number().min(4).max(64).optional(),
   authorizedModels: z.array(AuthorizedModelInputSchema).max(300).optional(),
+  hasExistingDesktop: z.boolean().optional(),
+  existingEligibleAmount: z.number().min(0).max(500000).optional(),
 });
 
 const DatasheetResearchRequestSchema = z.object({
@@ -264,7 +266,7 @@ const ANALYSIS_SCHEMA = {
           description: { type: 'string' },
           category: {
             type: 'string',
-            enum: ['notebook', 'desktop', 'tablet', 'nao_permitido'],
+            enum: ['notebook', 'desktop', 'tablet', 'periferico_desktop', 'nao_permitido'],
           },
           manufacturer: { type: 'string', description: 'Fabricante/marca do equipamento (ex.: Dell, Lenovo, Samsung, Apple, Acer, HP, Asus). Vazio se não identificável.' },
           model: { type: 'string', description: 'Modelo exato ou código comercial/part number do equipamento (ex.: Inspiron 15 3520, Galaxy Tab S9 FE SM-X510). Vazio se não identificável.' },
@@ -348,30 +350,41 @@ function buildSystemInstruction(params: {
   tabletMinRamGb: number;
   expectedUserName: string;
   expectedUserCpf: string;
+  hasExistingDesktop?: boolean;
+  existingEligibleAmount?: number;
 }) {
+  const existingNote = params.hasExistingDesktop
+    ? `\n   - CONTEXTO DO SERVIDOR: Este servidor JÁ possui NF-e válida de computador DESKTOP registrada anteriormente (valor elegível já acumulado: R$ ${(params.existingEligibleAmount || 0).toFixed(2)}). Portanto, periféricos elegíveis de desktop (monitor, teclado ABNT/ABNT2, mouse, webcam, áudio, adaptadores) nesta NF-e SÃO ELEGÍVEIS para compor/somar o valor da cota!`
+    : params.existingEligibleAmount && params.existingEligibleAmount > 0
+      ? `\n   - CONTEXTO DO SERVIDOR: Este servidor já possui R$ ${params.existingEligibleAmount.toFixed(2)} em NF-e(s) anterior(es), porém ainda SEM computador Desktop confirmado.`
+      : '';
+
   return `Você é um auditor técnico-administrativo oficial da FAETEC (Fundação de Apoio à Escola Técnica do Estado do Rio de Janeiro), especializado na conferência de Notas Fiscais (NF-e / DANFE) da Cota de Compensação de Despesas Tecnológicas regida pelo Decreto Estadual nº 50.585, de 18 de dezembro de 2026 (Anexo Único).
 
 Analise o documento enviado com extremo rigor técnico e jurídico, respondendo exclusivamente em Português do Brasil no esquema JSON solicitado.
 
 REGRAS OFICIAIS DO DECRETO Nº 50.585/2026:
 1. VALOR DA COTA (Art. 1º e Art. 2º § 5º): R$ ${params.quotaAmount.toFixed(2)}.
+   - O servidor PODE enviar **mais de uma Nota Fiscal** (NF-e) e os valores elegíveis serão **somados** até o limite da cota de R$ ${params.quotaAmount.toFixed(2)}.${existingNote}
    - **INCLUA SEMPRE OS IMPOSTOS NO VALOR TOTAL E NOS ITENS**: NÃO exclua ICMS, ICMS-ST, IPI, PIS, COFINS, FCP, DIFAL, tributos destacados ou frete destacado na NF-e. O campo "totalAmount" deve refletir o **Valor Total da Nota Fiscal (vNF, com todos os impostos inclusos)**. Da mesma forma, inclua os impostos incidentes nos campos "unitPrice" e "totalPrice" dos itens elegíveis.
    - Se o valor total elegível (com impostos inclusos) for **maior ou igual a R$ ${params.quotaAmount.toFixed(2)}** e as especificações e demais regras estiverem corretas, a cota é integralmente quitada (excedente por conta do servidor): **classifique obrigatoriamente como recommendedStatus: "regular" e compliant: true**. NUNCA gere erro, pendência, alerta ou falha pelo fato de o valor ultrapassar R$ ${params.quotaAmount.toFixed(2)} ou por haver impostos destacados.
-   - Se o valor elegível (com impostos inclusos) for < R$ ${params.quotaAmount.toFixed(2)}, sinalize alerta/observação de restituição parcial da diferença ao erário (Art. 7º).
+   - Se o valor elegível (com impostos inclusos) for < R$ ${params.quotaAmount.toFixed(2)}, NÃO marque como irregular apenas por ser menor que a cota (pois o servidor pode complementar com outra NF-e elegível ou restituir a diferença ao erário).
 2. DATA DE EMISSÃO (Art. 6º § 2º): Despesas elegíveis a partir de ${params.eligibleStartDate} até ${params.submissionEndDate}. Datas anteriores a ${params.eligibleStartDate} ou posteriores ao prazo são IRREGULARES.
 3. TITULARIDADE (Art. 6º § 3º): A NF-e deve estar emitida em nome e CPF do servidor beneficiário.
    ${params.expectedUserName ? `- Nome esperado do servidor: "${params.expectedUserName}".` : ''}
    ${params.expectedUserCpf ? `- CPF esperado do servidor: "${params.expectedUserCpf}". Compare apenas dígitos.` : ''}
    - Se o CPF/nome na NF-e for claramente de terceiro diferente, marque como irregularidade grave.
-4. CATEGORIAS PERMITIDAS (Art. 2º e § 2º): SOMENTE:
-   - I - Notebooks
-   - II - Computadores Desktop
-   - III - Tablets
-   - É permitido adquirir 1 ou mais equipamentos dessas categorias na mesma NF-e.
-   - NÃO SÃO PERMITIDOS: celulares/smartphones, impressoras, monitores avulsos, teclados/mouses/periféricos avulsos, licenças de software, antivírus, garantias estendidas separadas, serviços, cabos ou acessórios isolados. Classifique-os como "nao_permitido" e ineligible (eligible: false).
+4. CATEGORIAS PERMITIDAS (Art. 2º e § 2º):
+   - "notebook": Notebooks (equipamento principal completo)
+   - "desktop": Computadores Desktop / Torre / SFF / Mini PC / All-in-One (equipamento principal obrigatório para liberar periféricos)
+   - "tablet": Tablets (equipamento principal completo)
+   - "periferico_desktop": Periféricos elegíveis OPCIONAIS de Desktop que compõem o conjunto do Anexo Único: **monitor LED/LCD (>= 21,5" Full HD ou compatível), teclado (preferencialmente ABNT/ABNT2), mouse, webcam HD, headset/microfone/alto-falantes, adaptador Ethernet RJ-45 ou Wi-Fi USB/PCIe, cabos de vídeo HDMI/DisplayPort/USB-C necessários à ligação do desktop**.
+     * **REGRA OBRIGATÓRIA DO DESKTOP**: Periféricos de desktop ("periferico_desktop") **NÃO são elegíveis sozinhos**! Eles só passam a ser elegíveis para soma quando o servidor apresentar um computador **Desktop** (na mesma NF-e ou em outra NF-e já enviada). Caso esta NF-e contenha periférico elegível mas não haja Desktop confirmado, classifique o item como category: "periferico_desktop", eligible: true (pois o periférico em si é do tipo permitido; o sistema verificará a obrigatoriedade do Desktop e aguardará o envio da NF-e de Desktop).
+   - "nao_permitido": celulares/smartphones, impressoras, scanners, roteadores avulsos, licenças de software, antivírus, garantias estendidas separadas, serviços, mobiliário, cadeiras, fones Bluetooth de uso pessoal/entretenimento, eletrônicos sem relação com desktop/notebook/tablet. Classifique-os como "nao_permitido" e eligible: false.
 5. ESPECIFICAÇÕES TÉCNICAS MÍNIMAS (ANEXO ÚNICO OFICIAL DO DECRETO):
    - NOTEBOOK: Processador Intel Core i3, AMD Ryzen 3 ou equivalente em comercialização/suporte ativo; RAM >= 8 GB; SSD >= 256 GB; Tela >= 14" Full HD (1920x1080); Wi-Fi 802.11ac+ e Bluetooth; mín. 2 USB (1 USB 3.0+), HDMI/DisplayPort/USB-C; microfone e alto-falantes; webcam HD 720p; teclado ABNT/ABNT2 e touchpad; carregador bivolt 110-240V; SO Windows/Linux/ChromeOS vigente; garantia mínima de 12 meses.
-   - DESKTOP: Processador Intel Core i3, AMD Ryzen 3 ou equivalente; RAM >= 8 GB; SSD >= 256 GB; formato Torre/compacto/SFF/mini/All-in-One; Ethernet RJ-45 (nativa ou adaptador) e Wi-Fi 802.11ac+; vídeo HDMI/DP/USB-C; mín. 4 USB (2 USB 3.0+); áudio; teclado ABNT/ABNT2 e mouse; Monitor LED mín. 21,5" Full HD (1920x1080); SO vigente; garantia mínima de 12 meses.
+   - DESKTOP: Processador Intel Core i3, AMD Ryzen 3 ou equivalente; RAM >= 8 GB; SSD >= 256 GB; formato Torre/compacto/SFF/mini/All-in-One; Ethernet RJ-45 (nativa ou adaptador) e Wi-Fi 802.11ac+; vídeo HDMI/DP/USB-C; mín. 4 USB (2 USB 3.0+); áudio; teclado ABNT/ABNT2 e mouse (podem constar na mesma NF-e ou em NF-e complementar de periféricos); Monitor LED mín. 21,5" Full HD (1920x1080) (pode constar na mesma NF-e ou em NF-e complementar de periféricos); SO vigente; garantia mínima de 12 meses.
+   - PERIFÉRICO DE DESKTOP ("periferico_desktop"): Se for monitor, verificar tela mín. 21,5" Full HD (1920x1080) (se for claramente inferior, ex.: 18.5" HD, sinalize issue técnica). Para teclado, mouse, webcam, áudio e adaptadores, verifique compatibilidade com computador desktop e garantia.
    - TABLET (ATENÇÃO — REGRA OFICIAL DO DECRETO): Tela sensível ao toque mín. 10,5"; Processador mín. 8 núcleos (ou arquitetura equivalente em suporte ativo); Memória RAM FÍSICA mínima de ${params.tabletMinRamGb} GB (memória RAM virtual/expandida NÃO é computada!); Armazenamento interno mín. 128 GB; Wi-Fi 802.11ac+ e Bluetooth 5.0+; porta USB-C ou equiv.; microfone e alto-falantes; câmera traseira mín. 8 MP e frontal mín. 5 MP; bateria mín. 8h de uso ou 7.000 mAh; SO Android/iPadOS/Windows com suporte vigente; garantia mínima de 12 meses.
 6. AVALIAÇÃO PRUDENTE:
    - Se o documento NÃO for uma Nota Fiscal (ou estiver ilegível/cortado), marque recommendedStatus: "irregular" e explique claramente.
@@ -465,7 +478,7 @@ function inferManufacturerAndModel(manufacturerRaw: string, modelRaw: string, br
 
 function findAuthorizedCatalogMatch(
   item: {
-    category: 'notebook' | 'desktop' | 'tablet' | 'nao_permitido';
+    category: 'notebook' | 'desktop' | 'tablet' | 'periferico_desktop' | 'nao_permitido';
     manufacturer: string;
     model: string;
     brandModel: string;
@@ -473,7 +486,7 @@ function findAuthorizedCatalogMatch(
   },
   authorizedModels: AuthorizedModelInput[]
 ): AuthorizedModelInput | null {
-  if (item.category === 'nao_permitido' || authorizedModels.length === 0) return null;
+  if (item.category === 'nao_permitido' || item.category === 'periferico_desktop' || authorizedModels.length === 0) return null;
 
   const itemKey = normalizeModelKeyServer(item.manufacturer, item.model);
   const fullTextKey = normalizeModelKeyServer('', `${item.brandModel} ${item.description}`);
@@ -569,7 +582,7 @@ function computeEligibleWithTaxesServer(
 
 function normalizeAnalysisResult(raw: unknown) {
   const data = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
-  const validCategories = ['notebook', 'desktop', 'tablet', 'nao_permitido'] as const;
+  const validCategories = ['notebook', 'desktop', 'tablet', 'periferico_desktop', 'nao_permitido'] as const;
   const validRecommended = ['regular', 'irregular', 'em_analise'] as const;
   const validRuleStatus = ['ok', 'alerta', 'falha'] as const;
 
@@ -585,11 +598,12 @@ function normalizeAnalysisResult(raw: unknown) {
       brandModel,
       description
     );
+    const resolvedCategory = validCategories.includes(cat as (typeof validCategories)[number])
+      ? (cat as (typeof validCategories)[number])
+      : 'nao_permitido';
     return {
       description,
-      category: validCategories.includes(cat as (typeof validCategories)[number])
-        ? (cat as (typeof validCategories)[number])
-        : 'nao_permitido',
+      category: resolvedCategory,
       manufacturer: inferred.manufacturer,
       model: inferred.model,
       brandModel: brandModel || `${inferred.manufacturer} ${inferred.model}`.trim(),
@@ -607,6 +621,7 @@ function normalizeAnalysisResult(raw: unknown) {
       datasheetUrl: '',
       datasheetSpecs: '',
       newlyApprovedForCatalog: false,
+      peripheralPendingDesktop: false,
     };
   });
 
@@ -679,7 +694,7 @@ Responda APENAS com um objeto JSON válido (sem texto extra antes ou depois), se
   "items": [
     {
       "description": "string",
-      "category": "notebook" | "desktop" | "tablet" | "nao_permitido",
+      "category": "notebook" | "desktop" | "tablet" | "periferico_desktop" | "nao_permitido",
       "manufacturer": "string",
       "model": "string",
       "brandModel": "string",
@@ -1034,6 +1049,8 @@ async function startServer() {
       quotaAmount = 5000,
       tabletMinRamGb = 6,
       authorizedModels = [],
+      hasExistingDesktop = false,
+      existingEligibleAmount = 0,
     } = parsed.data;
 
     // Strip data URL prefix if present and rebuild normalized dataUrl
@@ -1049,6 +1066,8 @@ async function startServer() {
       tabletMinRamGb,
       expectedUserName,
       expectedUserCpf,
+      hasExistingDesktop,
+      existingEligibleAmount,
     });
 
     try {
@@ -1108,7 +1127,7 @@ async function startServer() {
       let datasheetSearchUsed = false;
 
       for (const item of result.items) {
-        if (item.category === 'nao_permitido') continue;
+        if (item.category === 'nao_permitido' || item.category === 'periferico_desktop') continue;
 
         const catalogHit = findAuthorizedCatalogMatch(item, authorizedModels);
         if (catalogHit) {
@@ -1181,8 +1200,65 @@ async function startServer() {
 
       result.datasheetSearchUsed = datasheetSearchUsed;
 
-      // Determine whether every eligible equipment item on this invoice was validated
-      const eligibleCategoryItems = result.items.filter((it) => it.category !== 'nao_permitido');
+      // Determine whether a Desktop is available (in this NF-e or previously submitted by the user)
+      const invoiceHasEligibleDesktop = result.items.some(
+        (it) => it.category === 'desktop' && it.eligible
+      );
+      const desktopSatisfied = invoiceHasEligibleDesktop || Boolean(hasExistingDesktop);
+
+      // Apply mandatory Desktop rule to optional desktop peripherals
+      let hasStandalonePendingPeripheral = false;
+      let hasUnlockedPeripheral = false;
+      for (const item of result.items) {
+        if (item.category !== 'periferico_desktop') continue;
+        const peripheralIsValidByItself =
+          item.eligible ||
+          item.issues.every((iss) =>
+            /desktop|sozinho|isolad[oa]|avuls[oa]|acompanh/i.test(iss)
+          );
+        if (peripheralIsValidByItself) {
+          if (desktopSatisfied) {
+            item.eligible = true;
+            item.peripheralPendingDesktop = false;
+            item.issues = item.issues.filter(
+              (iss) => !/desktop|sozinho|isolad[oa]|avuls[oa]|acompanh/i.test(iss)
+            );
+            hasUnlockedPeripheral = true;
+          } else {
+            item.eligible = false;
+            item.peripheralPendingDesktop = true;
+            item.issues = [
+              'Periférico não é elegível sozinho: é obrigatório enviar uma NF-e contendo um computador Desktop para liberar e somar o valor.',
+            ];
+            hasStandalonePendingPeripheral = true;
+          }
+        } else {
+          item.eligible = false;
+          item.peripheralPendingDesktop = false;
+        }
+      }
+
+      if (hasUnlockedPeripheral) {
+        result.checkedRules.push({
+          rule: 'Periféricos de Desktop',
+          status: 'ok',
+          detail: invoiceHasEligibleDesktop
+            ? 'Periférico(s) elegível(is) vinculado(s) ao computador Desktop desta NF-e e incluído(s) na soma.'
+            : 'Periférico(s) elegível(is) liberado(s) pelo computador Desktop já registrado pelo servidor e incluído(s) na soma.',
+        });
+      } else if (hasStandalonePendingPeripheral) {
+        result.checkedRules.push({
+          rule: 'Obrigatoriedade de Desktop (Periféricos)',
+          status: 'alerta',
+          detail:
+            'Periférico(s) elegível(is) identificado(s), porém não são elegíveis sozinhos. Envie uma NF-e com computador Desktop para somar o valor na cota.',
+        });
+      }
+
+      // Determine whether every primary equipment item on this invoice was validated
+      const eligibleCategoryItems = result.items.filter(
+        (it) => it.category !== 'nao_permitido' && it.category !== 'periferico_desktop'
+      );
       const allEligibleValidated =
         eligibleCategoryItems.length > 0 &&
         eligibleCategoryItems.every((it) => it.approvedByCatalog || it.newlyApprovedForCatalog);
@@ -1193,6 +1269,12 @@ async function startServer() {
         if (resolvedItemIssues.has(low)) return false;
         if (allEligibleValidated && isTechnicalSpecIssue(iss)) return false;
         if (isTaxOrExceedingQuotaIssue(iss)) return false;
+        if (
+          (hasUnlockedPeripheral || hasStandalonePendingPeripheral) &&
+          /monitor\s+avulso|teclado|mouse|perif[eé]ric[oa].*(?:avuls|isolad|n[aã]o\s+permitid|desktop)/i.test(iss)
+        ) {
+          return false;
+        }
         return true;
       });
       const finalIssues = Array.from(new Set([...keptFiscalIssues, ...addedDatasheetIssues]));
@@ -1217,25 +1299,36 @@ async function startServer() {
 
       const hasAnyEligibleItem = result.items.some((it) => it.eligible && it.category !== 'nao_permitido');
       const hasAnyDisqualifiedItem = result.items.some(
-        (it) => it.category !== 'nao_permitido' && !it.eligible
+        (it) => it.category !== 'nao_permitido' && !it.eligible && !it.peripheralPendingDesktop
       );
       const hasAnyRuleFailure = result.checkedRules.some((r) => r.status === 'falha');
       const eligibleWithTaxes = computeEligibleWithTaxesServer(result.items, result.totalAmount);
+      const combinedWithExisting = eligibleWithTaxes + (Number(existingEligibleAmount) || 0);
 
       result.issues = finalIssues;
-      if (finalIssues.length === 0 && hasAnyEligibleItem && !hasAnyDisqualifiedItem && !hasAnyRuleFailure) {
-        if (allEligibleValidated) {
+      if (hasStandalonePendingPeripheral && !hasAnyEligibleItem && finalIssues.length === 0 && !hasAnyRuleFailure) {
+        result.recommendedStatus = 'em_analise';
+        result.compliant = false;
+        const pendingDesktopMsg =
+          ' Periférico(s) elegível(is) aguardando NF-e de computador Desktop: sozinho(s), não entra(m) no cálculo da cota.';
+        if (!result.summary.includes('aguardando NF-e de computador Desktop')) {
+          result.summary = `${result.summary.trim()}${pendingDesktopMsg}`;
+        }
+      } else if (finalIssues.length === 0 && hasAnyEligibleItem && !hasAnyDisqualifiedItem && !hasAnyRuleFailure) {
+        if (allEligibleValidated || hasUnlockedPeripheral) {
           result.recommendedStatus = 'regular';
           result.compliant = true;
-          const confirmationNote =
-            ' Especificações técnicas confirmadas sem pendências (lista oficial / datasheet do fabricante).';
-          if (!result.summary.includes('confirmadas sem pendências')) {
-            result.summary = `${result.summary.trim()}${confirmationNote}`;
+          if (allEligibleValidated) {
+            const confirmationNote =
+              ' Especificações técnicas confirmadas sem pendências (lista oficial / datasheet do fabricante).';
+            if (!result.summary.includes('confirmadas sem pendências')) {
+              result.summary = `${result.summary.trim()}${confirmationNote}`;
+            }
           }
-        } else if (eligibleWithTaxes > quotaAmount) {
+        } else if (eligibleWithTaxes > quotaAmount || combinedWithExisting > quotaAmount) {
           result.recommendedStatus = 'regular';
           result.compliant = true;
-          const quotaNote = ` Valor total com impostos inclusos (${eligibleWithTaxes.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}) supera o teto da cota de ${quotaAmount.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}; enquadramento regular com excedente por conta do servidor.`;
+          const quotaNote = ` Valor total elegível com impostos inclusos (${combinedWithExisting.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}) supera o teto da cota de ${quotaAmount.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}; enquadramento regular com excedente por conta do servidor.`;
           if (!result.summary.includes('enquadramento regular')) {
             result.summary = `${result.summary.trim()}${quotaNote}`;
           }

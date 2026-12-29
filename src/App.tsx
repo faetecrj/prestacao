@@ -478,6 +478,7 @@ function MainApp() {
             <DashboardView
               users={allUsers}
               submissions={allSubmissions}
+              quotaAmount={settings.quotaAmount}
               onExportPdf={() => void handleExport('pdf')}
               onExportExcel={() => void handleExport('excel')}
               onGoToIrregularities={() => setActiveTab('irregulares')}
