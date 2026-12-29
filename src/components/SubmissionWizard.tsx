@@ -13,28 +13,28 @@ import {
   ShieldCheck,
   RefreshCw,
   ExternalLink,
-  FolderOpen,
   Download,
   Printer,
-  Paperclip,
   Trash2,
   X,
 } from 'lucide-react';
 import {
   CATEGORY_LABELS,
+  DESKTOP_COMPONENT_LABELS,
   STATUS_LABELS,
   computeSubmissionEndDate,
   computeUserPortfolioSummary,
+  evaluateDesktopBuildCompleteness,
   formatBRL,
   formatCpf,
   formatDateBR,
   formatDateTimeBR,
+  inferDesktopComponentRole,
   isPeripheralEligibleWithDesktop,
   safeExternalUrl,
   type AiAnalysisResult,
   type AuthorizedModel,
   type DecreeSettings,
-  type DriveFileEntry,
   type InvoiceItem,
   type NotificationRecord,
   type Submission,
@@ -42,7 +42,6 @@ import {
 } from '../types';
 import { getAuthIdToken } from '../lib/firebase';
 import {
-  attachDriveFilesToSubmission,
   autoRegisterDatasheetModels,
   canUserDeleteSubmission,
   checkDuplicateInvoice,
@@ -55,12 +54,6 @@ import {
   markNotificationAsRead,
   submitAppeal,
 } from '../lib/firestoreService';
-import {
-  DRIVE_ROOT_FOLDER_NAME,
-  downloadDriveImageAsDataUrl,
-  sanitizeCpfFolderName,
-  uploadFileToUserDriveFolder,
-} from '../lib/drive';
 import { exportMySubmissionPdf } from '../lib/exportReports';
 
 interface Props {
@@ -117,17 +110,13 @@ export function SubmissionWizard({
   const [previewThumb, setPreviewThumb] = useState('');
   const [fileName, setFileName] = useState('');
   const [fileHash, setFileHash] = useState('');
-  const [pendingInvoiceFile, setPendingInvoiceFile] = useState<File | null>(null);
   const [duplicateWarning, setDuplicateWarning] = useState<string | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
-  const [uploadStatusMsg, setUploadStatusMsg] = useState<string | null>(null);
   const [showAppealForm, setShowAppealForm] = useState(false);
   const [appealNotes, setAppealNotes] = useState('');
   const [manufacturerInfo, setManufacturerInfo] = useState('');
   const [manufacturerDatasheetUrl, setManufacturerDatasheetUrl] = useState('');
-  const [supplementFiles, setSupplementFiles] = useState<File[]>([]);
-  const [uploadingExtraDrive, setUploadingExtraDrive] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [deleteReason, setDeleteReason] = useState('');
@@ -135,8 +124,6 @@ export function SubmissionWizard({
   const [dragOver, setDragOver] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const supplementInputRef = useRef<HTMLInputElement>(null);
-  const quickDriveInputRef = useRef<HTMLInputElement>(null);
 
   const allTermAccepted = acceptedChecks.every(Boolean);
   const cpfDigits = cpf.replace(/\D/g, '');
@@ -145,9 +132,11 @@ export function SubmissionWizard({
     setAnalyzeError(null);
     setDuplicateWarning(null);
 
-    const allowed = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
-    if (!allowed.includes(file.type)) {
-      setAnalyzeError('Formato inválido. Envie uma imagem (JPG, PNG ou WEBP) ou PDF da Nota Fiscal.');
+    const isPdf =
+      file.type === 'application/pdf' ||
+      (!file.type && file.name.toLowerCase().endsWith('.pdf'));
+    if (!isPdf) {
+      setAnalyzeError('Formato inválido. Envie apenas a Nota Fiscal em formato PDF.');
       return;
     }
     if (file.size > 10 * 1024 * 1024) {
@@ -189,7 +178,7 @@ export function SubmissionWizard({
         },
         body: JSON.stringify({
           fileBase64: base64,
-          mimeType: file.type,
+          mimeType: 'application/pdf',
           expectedUserName: user.displayName,
           expectedUserCpf: cpf,
           eligibleStartDate: settings.eligibleStartDate,
@@ -213,7 +202,6 @@ export function SubmissionWizard({
       setPreviewThumb(thumb);
       setFileName(file.name);
       setFileHash(hash);
-      setPendingInvoiceFile(file);
 
       // Verify duplicate key immediately (blocks same NF-e even for same user on new upload)
       const dup = await checkDuplicateInvoice(
@@ -277,30 +265,6 @@ export function SubmissionWizard({
     }
   };
 
-  const isDrivePermissionOrAuthError = (err: unknown): boolean => {
-    if (err && typeof err === 'object' && 'code' in err) {
-      const code = (err as { code?: unknown }).code;
-      if (
-        code === 401 ||
-        code === 403 ||
-        code === 'auth/popup-closed-by-user' ||
-        code === 'auth/popup-blocked' ||
-        code === 'auth/cancelled-popup-request'
-      ) {
-        return true;
-      }
-    }
-    const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-    return (
-      msg.includes('permiss') ||
-      msg.includes('403') ||
-      msg.includes('401') ||
-      msg.includes('unauthorized') ||
-      msg.includes('autorização') ||
-      msg.includes('popup')
-    );
-  };
-
   const handleFinalSubmit = async () => {
     if (!analysis) return;
     if (duplicateWarning) {
@@ -308,53 +272,7 @@ export function SubmissionWizard({
       return;
     }
     setSubmitting(true);
-    setUploadStatusMsg(null);
-    let driveFolderId = '';
-    let driveFolderUrl = '';
-    let driveFileId = '';
-    let driveFileUrl = '';
-    let driveFileMimeType = '';
-    const driveFiles: DriveFileEntry[] = [];
-
-    let driveErrorOccurred = false;
-
     try {
-      if (pendingInvoiceFile) {
-        try {
-          setUploadStatusMsg(
-            `Salvando NF-e no Google Drive (${DRIVE_ROOT_FOLDER_NAME}/${sanitizeCpfFolderName(cpf)})...`
-          );
-          const uploaded = await uploadFileToUserDriveFolder({
-            file: pendingInvoiceFile,
-            cpf,
-            kind: 'nota_fiscal',
-          });
-          driveFolderId = uploaded.folderId;
-          driveFolderUrl = uploaded.folderUrl;
-          driveFileId = uploaded.fileEntry.id;
-          driveFileUrl = uploaded.fileEntry.webViewLink;
-          driveFileMimeType = uploaded.fileEntry.mimeType;
-          driveFiles.push(uploaded.fileEntry);
-        } catch (driveErr) {
-          driveErrorOccurred = true;
-          driveFolderId = '';
-          driveFolderUrl = '';
-          driveFileId = '';
-          driveFileUrl = '';
-          driveFileMimeType = '';
-          const driveMsg = isDrivePermissionOrAuthError(driveErr)
-            ? 'Sem permissão para gravar no Google Drive agora.'
-            : driveErr instanceof Error
-              ? driveErr.message
-              : 'Não foi possível enviar o arquivo ao Google Drive agora.';
-          onNotifyToast(
-            `${driveMsg} A prestação será gravada mesmo assim no sistema.`,
-            'info'
-          );
-        }
-      }
-
-      setUploadStatusMsg('Registrando protocolo no sistema...');
       const created = await createSubmission({
         user,
         cpf,
@@ -365,36 +283,21 @@ export function SubmissionWizard({
         previewThumbnail: previewThumb,
         fileName,
         fileHash,
-        driveFolderId,
-        driveFolderUrl,
-        driveFileId,
-        driveFileUrl,
-        driveFileMimeType,
-        driveFiles,
         existingSubmissions: ownSubmissions,
       });
-      onNotifyToast(
-        driveFileId
-          ? 'Nota Fiscal enviada, somada ao seu processo e salva no Google Drive!'
-          : driveErrorOccurred
-            ? 'Nota Fiscal gravada no sistema! O arquivo não pôde ser salvo no Google Drive agora e pode ser reenviado depois.'
-            : 'Nota Fiscal enviada e contabilizada com sucesso!',
-        'success'
-      );
+      onNotifyToast('Nota Fiscal enviada e contabilizada com sucesso!', 'success');
       onRefreshUser();
       setSelectedSubId(created.id);
       setAddingAnother(false);
       setAnalysis(null);
       setItems([]);
       setPreviewThumb('');
-      setPendingInvoiceFile(null);
       setStep(1);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Não foi possível enviar a prestação.';
       onNotifyToast(msg, 'error');
     } finally {
       setSubmitting(false);
-      setUploadStatusMsg(null);
     }
   };
 
@@ -404,94 +307,16 @@ export function SubmissionWizard({
       appealNotes.trim().length >= 5 ||
       manufacturerInfo.trim().length >= 5 ||
       manufacturerDatasheetUrl.trim().length >= 8;
-    if (!hasText && !analysis && supplementFiles.length === 0) {
+    if (!hasText && !analysis) {
       onNotifyToast(
-        'Reenvie a NF-e, anexe documentos do fabricante ou descreva as informações complementares.',
+        'Reenvie a NF-e em PDF ou descreva as informações complementares do fabricante.',
         'error'
       );
       return;
     }
 
     setSubmitting(true);
-    setUploadStatusMsg(null);
-    const targetCpf = latestSubmission.userCpf || cpf || user.cpf;
-    let driveFolderId = latestSubmission.driveFolderId || '';
-    let driveFolderUrl = latestSubmission.driveFolderUrl || '';
-    let driveFileId = '';
-    let driveFileUrl = '';
-    let driveFileMimeType = '';
-    const mergedDriveFiles: DriveFileEntry[] = [...(latestSubmission.driveFiles || [])];
-    let driveErrorOccurred = false;
-    let drivePermissionFailed = false;
-
     try {
-      if (pendingInvoiceFile) {
-        try {
-          setUploadStatusMsg(
-            `Salvando nova NF-e em ${DRIVE_ROOT_FOLDER_NAME}/${sanitizeCpfFolderName(targetCpf)}...`
-          );
-          const up = await uploadFileToUserDriveFolder({
-            file: pendingInvoiceFile,
-            cpf: targetCpf,
-            kind: 'nota_fiscal',
-            protocol: latestSubmission.protocol,
-          });
-          driveFolderId = up.folderId;
-          driveFolderUrl = up.folderUrl;
-          driveFileId = up.fileEntry.id;
-          driveFileUrl = up.fileEntry.webViewLink;
-          driveFileMimeType = up.fileEntry.mimeType;
-          mergedDriveFiles.push(up.fileEntry);
-        } catch (driveErr) {
-          driveErrorOccurred = true;
-          if (isDrivePermissionOrAuthError(driveErr)) {
-            drivePermissionFailed = true;
-          }
-          onNotifyToast(
-            isDrivePermissionOrAuthError(driveErr)
-              ? 'Sem permissão no Google Drive agora — a atualização será gravada mesmo assim no sistema.'
-              : driveErr instanceof Error
-                ? `${driveErr.message} (a atualização será gravada mesmo assim no sistema).`
-                : 'Falha temporária no envio da NF-e ao Google Drive. A atualização será salva mesmo assim.',
-            'info'
-          );
-        }
-      }
-
-      if (!drivePermissionFailed) {
-        for (const extraFile of supplementFiles.slice(0, 4)) {
-          try {
-            setUploadStatusMsg(`Enviando complemento "${extraFile.name}" ao Google Drive...`);
-            const up = await uploadFileToUserDriveFolder({
-              file: extraFile,
-              cpf: targetCpf,
-              kind: 'complemento_fabricante',
-              protocol: latestSubmission.protocol,
-            });
-            driveFolderId = up.folderId;
-            driveFolderUrl = up.folderUrl;
-            mergedDriveFiles.push(up.fileEntry);
-          } catch (driveErr) {
-            driveErrorOccurred = true;
-            if (isDrivePermissionOrAuthError(driveErr)) {
-              drivePermissionFailed = true;
-              onNotifyToast(
-                'Sem permissão no Google Drive para anexos — a atualização será gravada mesmo assim no sistema.',
-                'info'
-              );
-              break;
-            }
-            onNotifyToast(
-              driveErr instanceof Error
-                ? `Não foi possível enviar "${extraFile.name}" ao Google Drive: ${driveErr.message} (seguindo com a gravação no sistema).`
-                : `Não foi possível enviar "${extraFile.name}" ao Google Drive (seguindo com a gravação no sistema).`,
-              'info'
-            );
-          }
-        }
-      }
-
-      setUploadStatusMsg('Salvando atualização do protocolo...');
       await submitAppeal(
         user,
         latestSubmission,
@@ -505,27 +330,14 @@ export function SubmissionWizard({
         {
           manufacturerInfo: manufacturerInfo.trim(),
           manufacturerDatasheetUrl: manufacturerDatasheetUrl.trim(),
-          driveFolderId: driveFolderId || undefined,
-          driveFolderUrl: driveFolderUrl || undefined,
-          driveFileId: driveFileId || undefined,
-          driveFileUrl: driveFileUrl || undefined,
-          driveFileMimeType: driveFileMimeType || undefined,
-          driveFiles: mergedDriveFiles,
         }
       );
 
-      onNotifyToast(
-        driveErrorOccurred
-          ? 'Atualização gravada no sistema! Os arquivos que falharam no Google Drive podem ser reenviados depois.'
-          : 'NF-e / informações do fabricante registradas com sucesso!',
-        'success'
-      );
+      onNotifyToast('NF-e / informações do fabricante registradas com sucesso!', 'success');
       setShowAppealForm(false);
       setAppealNotes('');
       setManufacturerInfo('');
       setManufacturerDatasheetUrl('');
-      setSupplementFiles([]);
-      setPendingInvoiceFile(null);
       setAnalysis(null);
       setItems([]);
       onRefreshUser();
@@ -534,44 +346,6 @@ export function SubmissionWizard({
       onNotifyToast(msg, 'error');
     } finally {
       setSubmitting(false);
-      setUploadStatusMsg(null);
-    }
-  };
-
-  const handleQuickDriveUpload = async (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file || !latestSubmission) return;
-    if (file.size > 10 * 1024 * 1024) {
-      onNotifyToast('O arquivo ultrapassa o limite de 10 MB.', 'error');
-      return;
-    }
-    setUploadingExtraDrive(true);
-    try {
-      const targetCpf = latestSubmission.userCpf || cpf || user.cpf;
-      const up = await uploadFileToUserDriveFolder({
-        file,
-        cpf: targetCpf,
-        kind: latestSubmission.driveFileId ? 'complemento_fabricante' : 'nota_fiscal',
-        protocol: latestSubmission.protocol,
-      });
-      await attachDriveFilesToSubmission(user, latestSubmission, {
-        driveFolderId: up.folderId,
-        driveFolderUrl: up.folderUrl,
-        driveFileId: !latestSubmission.driveFileId ? up.fileEntry.id : undefined,
-        driveFileUrl: !latestSubmission.driveFileId ? up.fileEntry.webViewLink : undefined,
-        driveFileMimeType: !latestSubmission.driveFileId ? up.fileEntry.mimeType : undefined,
-        newFiles: [up.fileEntry],
-      });
-      onNotifyToast(
-        `Arquivo salvo em "${DRIVE_ROOT_FOLDER_NAME}/${sanitizeCpfFolderName(targetCpf)}" no Google Drive!`,
-        'success'
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Falha ao enviar arquivo ao Google Drive.';
-      onNotifyToast(msg, 'error');
-    } finally {
-      setUploadingExtraDrive(false);
     }
   };
 
@@ -579,21 +353,11 @@ export function SubmissionWizard({
     if (!latestSubmission) return;
     setExportingPdf(true);
     try {
-      let fullImage: string | null = null;
-      if (
-        latestSubmission.driveFileId &&
-        latestSubmission.driveFileMimeType?.startsWith('image/')
-      ) {
-        fullImage = await downloadDriveImageAsDataUrl(
-          latestSubmission.driveFileId,
-          latestSubmission.driveFileMimeType
-        );
-      }
       await exportMySubmissionPdf(
         latestSubmission,
-        fullImage || latestSubmission.previewThumbnail || undefined
+        latestSubmission.previewThumbnail || undefined
       );
-      onNotifyToast('PDF gerado com "Minha Prestação" e a Nota Fiscal armazenada!', 'success');
+      onNotifyToast('PDF gerado com "Minha Prestação" e os dados da Nota Fiscal!', 'success');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Falha ao gerar PDF.';
       onNotifyToast(msg, 'error');
@@ -631,7 +395,6 @@ export function SubmissionWizard({
       setAnalysis(null);
       setItems([]);
       setPreviewThumb('');
-      setPendingInvoiceFile(null);
       setStep(1);
       onRefreshUser();
     } catch (err) {
@@ -642,7 +405,9 @@ export function SubmissionWizard({
     }
   };
 
-  const previewHasDesktop = items.some((i) => i.category === 'desktop' && i.eligible);
+  const previewDesktopBuild = evaluateDesktopBuildCompleteness(items);
+  const previewHasDesktop =
+    previewDesktopBuild.isFunctional && items.some((i) => i.category === 'desktop' && i.eligible);
   const previewDesktopSatisfied = previewHasDesktop || portfolio.hasDesktop;
   const eligibleSum = computeEligibleAmountWithTaxes(
     items,
@@ -792,7 +557,6 @@ export function SubmissionWizard({
                   setAnalysis(null);
                   setItems([]);
                   setPreviewThumb('');
-                  setPendingInvoiceFile(null);
                   setAnalyzeError(null);
                   setDuplicateWarning(null);
                   setShowAppealForm(false);
@@ -975,11 +739,9 @@ export function SubmissionWizard({
                     setShowAppealForm(true);
                     setAnalysis(null);
                     setAnalyzeError(null);
-                    setPendingInvoiceFile(null);
                     setManufacturerInfo(latestSubmission.manufacturerInfo || '');
                     setManufacturerDatasheetUrl(latestSubmission.manufacturerDatasheetUrl || '');
                     setAppealNotes('');
-                    setSupplementFiles([]);
                   }}
                   className="inline-flex items-center gap-2 px-4 py-2 bg-faetec-700 text-white text-xs font-semibold rounded-lg hover:bg-faetec-800 cursor-pointer whitespace-nowrap"
                 >
@@ -1146,6 +908,14 @@ export function SubmissionWizard({
                           </td>
                           <td className="px-4 py-3 text-slate-600">
                             {CATEGORY_LABELS[it.category]}
+                            {(() => {
+                              const role = inferDesktopComponentRole(it);
+                              return role && role !== 'complete' ? (
+                                <span className="block text-[11px] font-medium text-faetec-700">
+                                  {DESKTOP_COMPONENT_LABELS[role]}
+                                </span>
+                              ) : null;
+                            })()}
                           </td>
                           <td className="px-4 py-3 text-xs text-slate-600 max-w-xs">
                             <p>{it.datasheetSpecs || it.detectedSpecs || '—'}</p>
@@ -1225,87 +995,6 @@ export function SubmissionWizard({
                 </div>
               )}
 
-              {/* Google Drive Folder & Stored Files */}
-              <div className="p-4 rounded-lg bg-faetec-50/60 border border-faetec-700/20 space-y-3 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-faetec-900 font-semibold">
-                    <FolderOpen className="w-4 h-4 text-faetec-700 shrink-0" />
-                    <span>
-                      Google Drive · {DRIVE_ROOT_FOLDER_NAME}/{sanitizeCpfFolderName(latestSubmission.userCpf || cpf)}
-                    </span>
-                  </div>
-                  <div className="no-print flex flex-wrap items-center gap-2">
-                    <input
-                      ref={quickDriveInputRef}
-                      type="file"
-                      accept="image/jpeg,image/png,image/webp,application/pdf"
-                      onChange={(e) => void handleQuickDriveUpload(e)}
-                      className="hidden"
-                    />
-                    <button
-                      type="button"
-                      disabled={uploadingExtraDrive}
-                      onClick={() => quickDriveInputRef.current?.click()}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-faetec-700/30 bg-white text-faetec-700 font-semibold hover:bg-faetec-50 cursor-pointer disabled:opacity-50"
-                    >
-                      {uploadingExtraDrive ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Paperclip className="w-3.5 h-3.5" />
-                      )}
-                      <span>Salvar arquivo no Drive</span>
-                    </button>
-                    {(() => {
-                      const safeFolderUrl = safeExternalUrl(latestSubmission.driveFolderUrl);
-                      return safeFolderUrl ? (
-                        <a
-                          href={safeFolderUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-semibold"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                          <span>Abrir pasta</span>
-                        </a>
-                      ) : null;
-                    })()}
-                  </div>
-                </div>
-
-                {latestSubmission.driveFiles && latestSubmission.driveFiles.length > 0 ? (
-                  <ul className="divide-y divide-faetec-700/10 bg-white border border-faetec-700/15 rounded-lg overflow-hidden">
-                    {latestSubmission.driveFiles.map((f) => {
-                      const safeFileUrl = safeExternalUrl(f.webViewLink);
-                      return (
-                        <li key={f.id} className="px-3.5 py-2 flex items-center justify-between gap-3">
-                          <div className="min-w-0">
-                            <p className="font-medium text-slate-900 truncate">{f.name}</p>
-                            <p className="text-[11px] text-slate-500">
-                              {f.kind === 'nota_fiscal' ? 'Nota Fiscal' : 'Complemento do fabricante'} ·{' '}
-                              {formatDateTimeBR(f.uploadedAt)}
-                            </p>
-                          </div>
-                          {safeFileUrl && (
-                            <a
-                              href={safeFileUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-semibold shrink-0"
-                            >
-                              <ExternalLink className="w-3.5 h-3.5" />
-                              <span>Abrir</span>
-                            </a>
-                          )}
-                        </li>
-                      );
-                    })}
-                  </ul>
-                ) : (
-                  <p className="text-slate-600">
-                    Nenhum arquivo enviado ao Google Drive ainda para este protocolo. Use &ldquo;Salvar arquivo no Drive&rdquo; ou reenvie a NF-e para arquivar na pasta do seu CPF.
-                  </p>
-                )}
-              </div>
             </div>
           </section>
 
@@ -1314,26 +1003,12 @@ export function SubmissionWizard({
             <div className="px-6 py-4 bg-slate-50 print:bg-faetec-700 print:text-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-bold">
-                  Nota Fiscal Armazenada — {latestSubmission.protocol}
+                  Nota Fiscal Registrada — {latestSubmission.protocol}
                 </h3>
                 <p className="text-xs text-slate-500 print:text-white/90 mt-0.5">
-                  Arquivo: {latestSubmission.fileName || 'nota-fiscal'} · Pasta: {DRIVE_ROOT_FOLDER_NAME}/{sanitizeCpfFolderName(latestSubmission.userCpf || cpf)}
+                  Arquivo: {latestSubmission.fileName || 'nota-fiscal.pdf'}
                 </p>
               </div>
-              {(() => {
-                const safeDriveUrl = safeExternalUrl(latestSubmission.driveFileUrl);
-                return safeDriveUrl ? (
-                  <a
-                    href={safeDriveUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="no-print inline-flex items-center gap-1 text-xs font-semibold text-faetec-700 hover:underline"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    <span>Abrir NF-e no Google Drive</span>
-                  </a>
-                ) : null;
-              })()}
             </div>
 
             <div className="p-6">
@@ -1341,7 +1016,7 @@ export function SubmissionWizard({
                 <div className="flex flex-col items-center gap-3">
                   <img
                     src={latestSubmission.previewThumbnail}
-                    alt="Nota fiscal armazenada"
+                    alt="Nota fiscal registrada"
                     className="max-h-[680px] w-auto rounded-lg border border-slate-200 object-contain bg-slate-50"
                   />
                   <p className="text-[11px] font-mono text-slate-500">
@@ -1352,28 +1027,12 @@ export function SubmissionWizard({
                 <div className="p-8 rounded-lg border border-dashed border-slate-300 bg-slate-50 text-center space-y-2 text-xs text-slate-600">
                   <FileText className="w-8 h-8 text-faetec-700 mx-auto" />
                   <p className="font-semibold text-slate-800">
-                    Comprovante armazenado em formato PDF ou sem prévia de imagem local.
+                    Comprovante enviado em formato PDF e registrado no protocolo.
                   </p>
                   <p>
                     Arquivo: <span className="font-mono">{latestSubmission.fileName || 'nota-fiscal.pdf'}</span> · Hash:{' '}
                     <span className="font-mono">{(latestSubmission.fileHash || '—').slice(0, 32)}</span>
                   </p>
-                  {(() => {
-                    const safeDriveUrl = safeExternalUrl(latestSubmission.driveFileUrl);
-                    return safeDriveUrl ? (
-                      <p className="pt-1">
-                        <a
-                          href={safeDriveUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-faetec-700 font-semibold hover:underline"
-                        >
-                          <ExternalLink className="w-3.5 h-3.5" />
-                          <span>Visualizar arquivo completo no Google Drive</span>
-                        </a>
-                      </p>
-                    ) : null;
-                  })()}
                 </div>
               )}
             </div>
@@ -1403,7 +1062,6 @@ export function SubmissionWizard({
                   setAddingAnother(false);
                   setAnalysis(null);
                   setItems([]);
-                  setPendingInvoiceFile(null);
                 }}
                 className="text-sm font-medium text-slate-600 hover:text-slate-900 cursor-pointer"
               >
@@ -1566,54 +1224,6 @@ export function SubmissionWizard({
                         className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm text-slate-900 focus:outline-none focus:border-faetec-700"
                       />
                     </div>
-
-                    <div className="space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-xs font-semibold text-slate-700">
-                          Documentos complementares do fabricante (salvos em {DRIVE_ROOT_FOLDER_NAME}/{sanitizeCpfFolderName(latestSubmission?.userCpf || cpf)})
-                        </span>
-                        <input
-                          ref={supplementInputRef}
-                          type="file"
-                          multiple
-                          accept="image/jpeg,image/png,image/webp,application/pdf"
-                          onChange={(e) => {
-                            const picked = Array.from(e.target.files || []).filter(
-                              (f) => f.size <= 10 * 1024 * 1024
-                            );
-                            setSupplementFiles((prev) => [...prev, ...picked].slice(0, 4));
-                            e.target.value = '';
-                          }}
-                          className="hidden"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => supplementInputRef.current?.click()}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 bg-white text-slate-700 text-xs font-semibold rounded-lg hover:bg-slate-50 cursor-pointer"
-                        >
-                          <Paperclip className="w-3.5 h-3.5" />
-                          <span>Anexar ficha / PDF</span>
-                        </button>
-                      </div>
-                      {supplementFiles.length > 0 && (
-                        <ul className="divide-y divide-slate-200 border border-slate-200 rounded-lg bg-white text-xs">
-                          {supplementFiles.map((f, idx) => (
-                            <li key={`${f.name}-${idx}`} className="px-3 py-2 flex items-center justify-between gap-2">
-                              <span className="truncate text-slate-800">{f.name}</span>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setSupplementFiles((prev) => prev.filter((_, i) => i !== idx))
-                                }
-                                className="text-red-700 hover:underline font-medium shrink-0 cursor-pointer"
-                              >
-                                Remover
-                              </button>
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
                   </div>
                 )}
 
@@ -1634,7 +1244,7 @@ export function SubmissionWizard({
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept="image/jpeg,image/png,image/webp,application/pdf"
+                    accept="application/pdf,.pdf"
                     onChange={handleFileChange}
                     className="hidden"
                   />
@@ -1656,11 +1266,11 @@ export function SubmissionWizard({
                       <div>
                         <p className="text-sm font-semibold text-slate-900">
                           {showAppealForm
-                            ? 'Anexe uma nova NF-e ou comprovante complementar (opcional)'
-                            : 'Clique para selecionar ou arraste sua Nota Fiscal (NF-e / DANFE)'}
+                            ? 'Anexe uma nova NF-e em PDF (opcional)'
+                            : 'Clique para selecionar ou arraste sua Nota Fiscal em PDF (NF-e / DANFE)'}
                         </p>
                         <p className="text-xs text-slate-500 mt-1">
-                          Aceita PDF, JPG, PNG ou WEBP · Máximo 10 MB
+                          Somente arquivos PDF · Máximo 10 MB
                         </p>
                       </div>
                     </div>
@@ -1707,7 +1317,7 @@ export function SubmissionWizard({
                       {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
                       <span>
                         {submitting
-                          ? uploadStatusMsg || 'Salvando...'
+                          ? 'Salvando...'
                           : 'Salvar complementação / reenvio'}
                       </span>
                     </button>
@@ -1854,6 +1464,40 @@ export function SubmissionWizard({
                   </div>
                 )}
 
+                {/* Custom-built Desktop Completeness Notice */}
+                {previewDesktopBuild.isCustomBuild && (
+                  <div
+                    className={`p-4 rounded-lg border text-xs flex items-start gap-2.5 ${
+                      previewDesktopBuild.isFunctional
+                        ? 'border-green-200 bg-green-50 text-green-900'
+                        : 'border-red-200 bg-red-50 text-red-900'
+                    }`}
+                  >
+                    {previewDesktopBuild.isFunctional ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0 text-green-600 mt-0.5" />
+                    ) : (
+                      <XCircle className="w-4 h-4 shrink-0 text-red-600 mt-0.5" />
+                    )}
+                    <div className="space-y-1">
+                      <p className="font-semibold">
+                        {previewDesktopBuild.isFunctional
+                          ? 'Desktop montado validado — itens essenciais presentes'
+                          : 'Desktop montado incompleto — faltam itens essenciais'}
+                      </p>
+                      <p>
+                        {previewDesktopBuild.isFunctional
+                          ? 'A NF-e contém Processador (CPU), Placa-mãe, Memória RAM e Armazenamento (SSD/HD). Todas as peças elegíveis do computador e periféricos vinculados são somados na cota.'
+                          : `Faltam componente(s) indispensável(is) para o funcionamento do desktop: ${previewDesktopBuild.missingEssentialLabels.join(', ')}.`}
+                      </p>
+                      {previewDesktopBuild.optionalWarnings.length > 0 && (
+                        <p className="text-amber-800 pt-0.5">
+                          {previewDesktopBuild.optionalWarnings.join(' ')}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 {/* Extracted Equipment Details & Datasheet Verification */}
                 {items.length > 0 && (
                   <div className="space-y-2">
@@ -1870,6 +1514,12 @@ export function SubmissionWizard({
                                 : it.brandModel || it.description}{' '}
                               <span className="font-normal text-slate-500">
                                 · {CATEGORY_LABELS[it.category]}
+                                {(() => {
+                                  const role = inferDesktopComponentRole(it);
+                                  return role && role !== 'complete'
+                                    ? ` (${DESKTOP_COMPONENT_LABELS[role]})`
+                                    : '';
+                                })()}
                               </span>
                             </p>
                             <p className="text-slate-600 leading-relaxed">
@@ -1982,7 +1632,7 @@ export function SubmissionWizard({
                     {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
                     <span>
                       {submitting
-                        ? uploadStatusMsg || 'Registrando protocolo...'
+                        ? 'Registrando protocolo...'
                         : 'Confirmar e enviar prestação'}
                     </span>
                   </button>

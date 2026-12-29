@@ -11,16 +11,17 @@ import {
   AlertTriangle,
   ShieldCheck,
   ExternalLink,
-  FolderOpen,
   Trash2,
 } from 'lucide-react';
 import {
   CATEGORY_LABELS,
+  DESKTOP_COMPONENT_LABELS,
   STATUS_LABELS,
   computeUserPortfolioSummary,
   formatBRL,
   formatDateBR,
   formatDateTimeBR,
+  inferDesktopComponentRole,
   isPeripheralEligibleWithDesktop,
   safeExternalUrl,
   type DecreeSettings,
@@ -494,56 +495,6 @@ export function SubmissionsReviewView({
                 </div>
               )}
 
-              {(selectedSub.driveFolderUrl || (selectedSub.driveFiles && selectedSub.driveFiles.length > 0)) && (
-                <div className="p-3.5 rounded-lg bg-faetec-50/60 border border-faetec-700/20 text-xs space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-semibold text-faetec-900 inline-flex items-center gap-1.5">
-                      <FolderOpen className="w-4 h-4 text-faetec-700" />
-                      <span>Google Drive · prestacao de contas/{(selectedSub.userCpf || '').replace(/\D/g, '') || 'sem_cpf'}</span>
-                    </span>
-                    {safeExternalUrl(selectedSub.driveFolderUrl) && (
-                      <a
-                        href={safeExternalUrl(selectedSub.driveFolderUrl)!}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-semibold"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>Abrir pasta</span>
-                      </a>
-                    )}
-                  </div>
-                  {selectedSub.driveFiles && selectedSub.driveFiles.length > 0 && (
-                    <ul className="divide-y divide-faetec-700/10">
-                      {selectedSub.driveFiles.map((f) => {
-                        const safeLink = safeExternalUrl(f.webViewLink);
-                        return (
-                          <li key={f.id} className="py-1.5 flex items-center justify-between gap-2">
-                            <span className="truncate text-slate-800">
-                              {f.name}{' '}
-                              <span className="text-slate-500">
-                                ({f.kind === 'nota_fiscal' ? 'NF-e' : 'Complemento'})
-                              </span>
-                            </span>
-                            {safeLink && (
-                              <a
-                                href={safeLink}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 text-faetec-700 hover:underline font-medium shrink-0"
-                              >
-                                <ExternalLink className="w-3 h-3" />
-                                <span>Abrir</span>
-                              </a>
-                            )}
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
-                </div>
-              )}
-
               <div>
                 <h4 className="text-xs font-bold text-slate-800 mb-1">Parecer técnico da IA</h4>
                 <p className="text-xs text-slate-600 leading-relaxed">{selectedSub.aiAnalysis.summary}</p>
@@ -575,6 +526,12 @@ export function SubmissionsReviewView({
                             ? `${it.manufacturer} ${it.model}`
                             : it.brandModel || it.description}{' '}
                           · {CATEGORY_LABELS[it.category]}
+                          {(() => {
+                            const role = inferDesktopComponentRole(it);
+                            return role && role !== 'complete'
+                              ? ` (${DESKTOP_COMPONENT_LABELS[role]})`
+                              : '';
+                          })()}
                         </p>
                         <p className="text-slate-500">
                           {it.datasheetSpecs || it.detectedSpecs || 'Sem especificações extras'}

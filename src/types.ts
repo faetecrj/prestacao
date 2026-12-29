@@ -21,6 +21,31 @@ export type EquipmentCategory =
   | 'periferico_desktop'
   | 'nao_permitido';
 
+export type DesktopComponentRole =
+  | 'complete'
+  | 'cpu'
+  | 'motherboard'
+  | 'ram'
+  | 'storage'
+  | 'psu'
+  | 'case'
+  | 'gpu'
+  | 'cooler'
+  | 'network_adapter';
+
+export const DESKTOP_COMPONENT_LABELS: Record<DesktopComponentRole, string> = {
+  complete: 'Desktop completo',
+  cpu: 'Processador (CPU)',
+  motherboard: 'Placa-mãe',
+  ram: 'Memória RAM',
+  storage: 'Armazenamento (SSD/HD)',
+  psu: 'Fonte de alimentação',
+  case: 'Gabinete',
+  gpu: 'Placa de vídeo',
+  cooler: 'Cooler / Refrigeração',
+  network_adapter: 'Placa de rede / Wi-Fi',
+};
+
 export type NotificationType =
   | 'irregularidade'
   | 'pendencia'
@@ -74,6 +99,7 @@ export interface InvoiceItem {
   datasheetSpecs?: string;
   newlyApprovedForCatalog?: boolean;
   peripheralPendingDesktop?: boolean;
+  componentRole?: DesktopComponentRole;
 }
 
 export interface CheckedRule {
@@ -418,6 +444,154 @@ export function safeExternalUrl(url: string | null | undefined): string | null {
   }
 }
 
+const VALID_COMPONENT_ROLES: ReadonlyArray<DesktopComponentRole> = [
+  'complete',
+  'cpu',
+  'motherboard',
+  'ram',
+  'storage',
+  'psu',
+  'case',
+  'gpu',
+  'cooler',
+  'network_adapter',
+];
+
+export function inferDesktopComponentRole(
+  item: Pick<InvoiceItem, 'category' | 'componentRole' | 'description' | 'brandModel'>
+): DesktopComponentRole | null {
+  if (item.category !== 'desktop') return null;
+  if (item.componentRole && VALID_COMPONENT_ROLES.includes(item.componentRole)) {
+    return item.componentRole;
+  }
+
+  const text = `${item.description || ''} ${item.brandModel || ''}`
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+
+  // Check explicit complete desktop systems first
+  if (
+    /\b(computador\s+desktop|desktop\s+completo|pc\s+completo|pc\s+montado|all[\s-]*in[\s-]*one|mini[\s-]*pc|\bsff\b|optiplex|thinkcentre|prodesk|vostro\s+desktop|ideacentre)\b/.test(
+      text
+    )
+  ) {
+    return 'complete';
+  }
+
+  // If a single line item describes CPU + RAM + storage together, it's a complete PC
+  const mentionsCpu = /\b(core\s*i[3579]|ryzen\s*[3579]|processador|intel\s+i[3579]|athlon|xeon)\b/.test(text);
+  const mentionsRam = /\b(\d+\s*gb\s*(?:de\s*)?(?:ram|ddr[345])|ddr[345]|memoria\s+ram)\b/.test(text);
+  const mentionsStorage = /\b(\d+\s*(?:gb|tb)\s*(?:ssd|nvme|hdd)|ssd\s*\d+|nvme\s*\d+|hd\s*\d+\s*tb)\b/.test(text);
+  if (mentionsCpu && mentionsRam && mentionsStorage) {
+    return 'complete';
+  }
+
+  if (/\b(placa[\s-]*mae|motherboard|mainboard|mobo)\b/.test(text)) return 'motherboard';
+  if (/\b(placa\s+de\s+video|gpu|geforce|rtx\s*\d{3,4}|gtx\s*\d{3,4}|radeon\s*rx|vga\s+pci)\b/.test(text)) return 'gpu';
+  if (/\b(fonte\s+(?:de\s+alimenta|atx|modular|real|pfc|80\s*plus|\d{3,4}\s*w)|psu|fonte\s+\d{3,4}w)\b/.test(text)) return 'psu';
+  if (/\b(gabinete|chassis|mid[\s-]*tower|full[\s-]*tower|mini[\s-]*tower)\b/.test(text)) return 'case';
+  if (/\b(water[\s-]*cooler|air[\s-]*cooler|cooler\s+para\s+processador|cooler\s+cpu|ventoinha|fan\s+\d{2,3}\s*mm)\b/.test(text)) return 'cooler';
+  if (/\b(placa\s+de\s+rede|adaptador\s*(?:wi[\s-]*fi|ethernet|pci[\s-]*e))\b/.test(text)) return 'network_adapter';
+  if (/\b(ssd|nvme|m\.2|hdd|disco\s+rigido|hd\s+interno|hd\s+sata)\b/.test(text)) return 'storage';
+  if (/\b(memoria\s*(?:ram|ddr[345])?|ddr[345]\b|udimm|dimm)\b/.test(text) && !mentionsCpu) return 'ram';
+  if (/\b(processador|cpu\b|core\s*i[3579]|ryzen\s*[3579]|athlon|celeron|pentium|xeon)\b/.test(text)) return 'cpu';
+
+  return 'complete';
+}
+
+export type EssentialDesktopPart = 'cpu' | 'motherboard' | 'ram' | 'storage';
+
+export interface DesktopBuildEvaluation {
+  hasCompleteDesktop: boolean;
+  isCustomBuild: boolean;
+  hasCpu: boolean;
+  hasMotherboard: boolean;
+  hasRam: boolean;
+  hasStorage: boolean;
+  hasPsu: boolean;
+  hasCase: boolean;
+  hasGpu: boolean;
+  missingEssential: EssentialDesktopPart[];
+  missingEssentialLabels: string[];
+  optionalWarnings: string[];
+  isFunctional: boolean;
+}
+
+const ESSENTIAL_PART_LABELS: Record<EssentialDesktopPart, string> = {
+  cpu: 'Processador (CPU)',
+  motherboard: 'Placa-mãe',
+  ram: 'Memória RAM',
+  storage: 'Armazenamento (SSD/HD)',
+};
+
+export function evaluateDesktopBuildCompleteness(items: InvoiceItem[]): DesktopBuildEvaluation {
+  let hasCompleteDesktop = false;
+  let componentCount = 0;
+  let hasCpu = false;
+  let hasMotherboard = false;
+  let hasRam = false;
+  let hasStorage = false;
+  let hasPsu = false;
+  let hasCase = false;
+  let hasGpu = false;
+
+  for (const item of items || []) {
+    if (item.category !== 'desktop') continue;
+    const role = inferDesktopComponentRole(item);
+    if (!role) continue;
+    if (role === 'complete') {
+      if (item.eligible) hasCompleteDesktop = true;
+      continue;
+    }
+    componentCount += 1;
+    if (role === 'cpu') hasCpu = true;
+    else if (role === 'motherboard') hasMotherboard = true;
+    else if (role === 'ram') hasRam = true;
+    else if (role === 'storage') hasStorage = true;
+    else if (role === 'psu') hasPsu = true;
+    else if (role === 'case') hasCase = true;
+    else if (role === 'gpu') hasGpu = true;
+  }
+
+  const isCustomBuild = !hasCompleteDesktop && componentCount > 0;
+  const missingEssential: EssentialDesktopPart[] = [];
+  if (isCustomBuild) {
+    if (!hasCpu) missingEssential.push('cpu');
+    if (!hasMotherboard) missingEssential.push('motherboard');
+    if (!hasRam) missingEssential.push('ram');
+    if (!hasStorage) missingEssential.push('storage');
+  }
+
+  const optionalWarnings: string[] = [];
+  if (isCustomBuild && missingEssential.length === 0) {
+    if (!hasPsu) {
+      optionalWarnings.push('Fonte de alimentação não consta nesta NF-e (confirme compatibilidade/posse).');
+    }
+    if (!hasCase) {
+      optionalWarnings.push('Gabinete não consta nesta NF-e (confirme compatibilidade/posse).');
+    }
+  }
+
+  const isFunctional = hasCompleteDesktop || (isCustomBuild && missingEssential.length === 0);
+
+  return {
+    hasCompleteDesktop,
+    isCustomBuild,
+    hasCpu,
+    hasMotherboard,
+    hasRam,
+    hasStorage,
+    hasPsu,
+    hasCase,
+    hasGpu,
+    missingEssential,
+    missingEssentialLabels: missingEssential.map((k) => ESSENTIAL_PART_LABELS[k]),
+    optionalWarnings,
+    isFunctional,
+  };
+}
+
 export function isPeripheralEligibleWithDesktop(item: InvoiceItem): boolean {
   if (item.category !== 'periferico_desktop') return false;
   return Boolean(item.eligible || item.peripheralPendingDesktop);
@@ -501,16 +675,25 @@ export function computeUserPortfolioSummary(
     };
   }
 
-  const hasDesktop = submissions.some((s) =>
-    (s.items || []).some((it) => it.category === 'desktop' && it.eligible)
-  );
-  const hasPrimaryEquipment = submissions.some((s) =>
-    (s.items || []).some(
-      (it) =>
-        (it.category === 'desktop' || it.category === 'notebook' || it.category === 'tablet') &&
-        it.eligible
-    )
-  );
+  const hasDesktop = submissions.some((s) => {
+    const items = s.items || [];
+    const evalDesktop = evaluateDesktopBuildCompleteness(items);
+    if (!evalDesktop.isFunctional) return false;
+    // For custom builds, require at least one eligible desktop component
+    return items.some((it) => it.category === 'desktop' && it.eligible);
+  });
+  const hasPrimaryEquipment = submissions.some((s) => {
+    const items = s.items || [];
+    const evalDesktop = evaluateDesktopBuildCompleteness(items);
+    const hasValidDesktop =
+      evalDesktop.isFunctional && items.some((it) => it.category === 'desktop' && it.eligible);
+    return (
+      hasValidDesktop ||
+      items.some(
+        (it) => (it.category === 'notebook' || it.category === 'tablet') && it.eligible
+      )
+    );
+  });
 
   let hasAnyPeripherals = false;
   let hasBlockedPeripherals = false;
@@ -519,7 +702,9 @@ export function computeUserPortfolioSummary(
 
   const perSubmission: SubmissionPortfolioBreakdown[] = submissions.map((sub) => {
     const subItems = sub.items || [];
-    const subHasDesktop = subItems.some((it) => it.category === 'desktop' && it.eligible);
+    const subEval = evaluateDesktopBuildCompleteness(subItems);
+    const subHasDesktop =
+      subEval.isFunctional && subItems.some((it) => it.category === 'desktop' && it.eligible);
     const subHasEligiblePeripheral = subItems.some(isPeripheralEligibleWithDesktop);
     if (subHasEligiblePeripheral) hasAnyPeripherals = true;
 

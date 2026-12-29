@@ -209,12 +209,9 @@ const AuthorizedModelInputSchema = z.object({
 
 const AnalyzeRequestSchema = z.object({
   fileBase64: z.string().min(10).max(16_000_000),
-  mimeType: z.enum([
-    'image/jpeg',
-    'image/png',
-    'image/webp',
-    'application/pdf',
-  ]),
+  mimeType: z.literal('application/pdf', {
+    message: 'Formato inválido. Envie apenas a Nota Fiscal em formato PDF.',
+  }),
   expectedUserName: z.string().max(200).optional(),
   expectedUserCpf: z.string().max(20).optional(),
   eligibleStartDate: z.string().max(20).optional(),
@@ -268,7 +265,24 @@ const ANALYSIS_SCHEMA = {
             type: 'string',
             enum: ['notebook', 'desktop', 'tablet', 'periferico_desktop', 'nao_permitido'],
           },
-          manufacturer: { type: 'string', description: 'Fabricante/marca do equipamento (ex.: Dell, Lenovo, Samsung, Apple, Acer, HP, Asus). Vazio se não identificável.' },
+          componentRole: {
+            type: 'string',
+            enum: [
+              'complete',
+              'cpu',
+              'motherboard',
+              'ram',
+              'storage',
+              'psu',
+              'case',
+              'gpu',
+              'cooler',
+              'network_adapter',
+            ],
+            description:
+              'Apenas quando category="desktop": "complete" para PC pronto/All-in-One/Mini PC, ou o papel da peça em desktop montado (cpu, motherboard, ram, storage, psu, case, gpu, cooler, network_adapter).',
+          },
+          manufacturer: { type: 'string', description: 'Fabricante/marca do equipamento (ex.: Dell, Lenovo, Samsung, Apple, Acer, HP, Asus, AMD, Intel, Kingston). Vazio se não identificável.' },
           model: { type: 'string', description: 'Modelo exato ou código comercial/part number do equipamento (ex.: Inspiron 15 3520, Galaxy Tab S9 FE SM-X510). Vazio se não identificável.' },
           brandModel: { type: 'string' },
           quantity: { type: 'number' },
@@ -376,19 +390,25 @@ REGRAS OFICIAIS DO DECRETO Nº 50.585/2026:
    - Se o CPF/nome na NF-e for claramente de terceiro diferente, marque como irregularidade grave.
 4. CATEGORIAS PERMITIDAS (Art. 2º e § 2º):
    - "notebook": Notebooks (equipamento principal completo)
-   - "desktop": Computadores Desktop / Torre / SFF / Mini PC / All-in-One (equipamento principal obrigatório para liberar periféricos)
+   - "desktop": Computadores Desktop / Torre / SFF / Mini PC / All-in-One (componentRole: "complete") **OU peças de um desktop montado na mesma NF-e** (componentRole: "cpu", "motherboard", "ram", "storage", "psu", "case", "gpu", "cooler", "network_adapter").
+     * **REGRA DO DESKTOP MONTADO (PEÇAS NA MESMA NF-e)**: Quando a nota fiscal trouxer diversos itens de hardware para montar um desktop (CPU/processador, placa-mãe, memória RAM, SSD/HD, placa de vídeo, fonte, gabinete, cooler, placa de rede), classifique cada peça elegível com category: "desktop" e seu respectivo componentRole.
+       - **ITENS ESSENCIAIS OBRIGATÓRIOS** para o funcionamento do desktop montado: **Processador (CPU)** + **Placa-mãe** + **Memória RAM** + **Armazenamento (SSD/NVMe/HD)**.
+       - Se a NF-e contiver TODOS os 4 itens essenciais (ex.: CPU + placa-mãe + RAM + SSD/HD), o desktop montado é **funcional e aceito**: marque todas as peças elegíveis do computador (inclusive placa de vídeo/GPU, fonte, gabinete, cooler, placa Wi-Fi) como eligible: true (sem rejeitar nenhuma peça individual por "não ter teclado/SO/monitor/SSD" isoladamente!).
+       - Se **FALTAR** qualquer item essencial que inviabilize o funcionamento (ex.: não ter CPU, não ter placa-mãe, não ter memória RAM ou não ter armazenamento HD/SSD), **NÃO aceite** o desktop montado: marque recommendedStatus: "irregular" e explique exatamente qual(is) componente(s) essencial(is) está(ão) faltando.
+       - Caso fonte ("psu") ou gabinete ("case") não constem na NF-e, mas os 4 itens essenciais estejam presentes, gere apenas um alerta ("alerta") informativo, mantendo os itens aceitos.
    - "tablet": Tablets (equipamento principal completo)
    - "periferico_desktop": Periféricos elegíveis OPCIONAIS de Desktop que compõem o conjunto do Anexo Único: **monitor LED/LCD (>= 21,5" Full HD ou compatível), teclado (preferencialmente ABNT/ABNT2), mouse, webcam HD, headset/microfone/alto-falantes, adaptador Ethernet RJ-45 ou Wi-Fi USB/PCIe, cabos de vídeo HDMI/DisplayPort/USB-C necessários à ligação do desktop**.
-     * **REGRA OBRIGATÓRIA DO DESKTOP**: Periféricos de desktop ("periferico_desktop") **NÃO são elegíveis sozinhos**! Eles só passam a ser elegíveis para soma quando o servidor apresentar um computador **Desktop** (na mesma NF-e ou em outra NF-e já enviada). Caso esta NF-e contenha periférico elegível mas não haja Desktop confirmado, classifique o item como category: "periferico_desktop", eligible: true (pois o periférico em si é do tipo permitido; o sistema verificará a obrigatoriedade do Desktop e aguardará o envio da NF-e de Desktop).
+     * **REGRA OBRIGATÓRIA DO DESKTOP**: Periféricos de desktop ("periferico_desktop") **NÃO são elegíveis sozinhos**! Eles só passam a ser elegíveis para soma quando o servidor apresentar um computador **Desktop completo ou desktop montado funcional** (na mesma NF-e ou em outra NF-e já enviada). Caso esta NF-e contenha periférico elegível mas não haja Desktop confirmado, classifique o item como category: "periferico_desktop", eligible: true (o sistema verificará a obrigatoriedade do Desktop e aguardará o envio da NF-e de Desktop).
    - "nao_permitido": celulares/smartphones, impressoras, scanners, roteadores avulsos, licenças de software, antivírus, garantias estendidas separadas, serviços, mobiliário, cadeiras, fones Bluetooth de uso pessoal/entretenimento, eletrônicos sem relação com desktop/notebook/tablet. Classifique-os como "nao_permitido" e eligible: false.
 5. ESPECIFICAÇÕES TÉCNICAS MÍNIMAS (ANEXO ÚNICO OFICIAL DO DECRETO):
    - NOTEBOOK: Processador Intel Core i3, AMD Ryzen 3 ou equivalente em comercialização/suporte ativo; RAM >= 8 GB; SSD >= 256 GB; Tela >= 14" Full HD (1920x1080); Wi-Fi 802.11ac+ e Bluetooth; mín. 2 USB (1 USB 3.0+), HDMI/DisplayPort/USB-C; microfone e alto-falantes; webcam HD 720p; teclado ABNT/ABNT2 e touchpad; carregador bivolt 110-240V; SO Windows/Linux/ChromeOS vigente; garantia mínima de 12 meses.
-   - DESKTOP: Processador Intel Core i3, AMD Ryzen 3 ou equivalente; RAM >= 8 GB; SSD >= 256 GB; formato Torre/compacto/SFF/mini/All-in-One; Ethernet RJ-45 (nativa ou adaptador) e Wi-Fi 802.11ac+; vídeo HDMI/DP/USB-C; mín. 4 USB (2 USB 3.0+); áudio; teclado ABNT/ABNT2 e mouse (podem constar na mesma NF-e ou em NF-e complementar de periféricos); Monitor LED mín. 21,5" Full HD (1920x1080) (pode constar na mesma NF-e ou em NF-e complementar de periféricos); SO vigente; garantia mínima de 12 meses.
+   - DESKTOP (completo ou montado): Processador Intel Core i3, AMD Ryzen 3 ou equivalente; RAM >= 8 GB (no desktop montado, **some** múltiplos pentes de memória!); SSD >= 256 GB (no desktop montado, aceite SSD/NVMe >= 256 GB; se houver apenas HD mecânico sem SSD, sinalize alerta/issue conforme o caso); formato Torre/compacto/SFF/mini/All-in-One; Ethernet RJ-45 (nativa ou adaptador) e Wi-Fi 802.11ac+; vídeo HDMI/DP/USB-C; mín. 4 USB (2 USB 3.0+); áudio; teclado ABNT/ABNT2 e mouse (podem constar na mesma NF-e ou em NF-e complementar de periféricos); Monitor LED mín. 21,5" Full HD (1920x1080) (pode constar na mesma NF-e ou em NF-e complementar de periféricos); SO vigente; garantia mínima de 12 meses.
    - PERIFÉRICO DE DESKTOP ("periferico_desktop"): Se for monitor, verificar tela mín. 21,5" Full HD (1920x1080) (se for claramente inferior, ex.: 18.5" HD, sinalize issue técnica). Para teclado, mouse, webcam, áudio e adaptadores, verifique compatibilidade com computador desktop e garantia.
    - TABLET (ATENÇÃO — REGRA OFICIAL DO DECRETO): Tela sensível ao toque mín. 10,5"; Processador mín. 8 núcleos (ou arquitetura equivalente em suporte ativo); Memória RAM FÍSICA mínima de ${params.tabletMinRamGb} GB (memória RAM virtual/expandida NÃO é computada!); Armazenamento interno mín. 128 GB; Wi-Fi 802.11ac+ e Bluetooth 5.0+; porta USB-C ou equiv.; microfone e alto-falantes; câmera traseira mín. 8 MP e frontal mín. 5 MP; bateria mín. 8h de uso ou 7.000 mAh; SO Android/iPadOS/Windows com suporte vigente; garantia mínima de 12 meses.
 6. AVALIAÇÃO PRUDENTE:
    - Se o documento NÃO for uma Nota Fiscal (ou estiver ilegível/cortado), marque recommendedStatus: "irregular" e explique claramente.
-   - Se a especificação na descrição abreviada da NF-e comprovar claramente que NÃO atende ao mínimo (ex.: "4GB RAM", "HD 1TB sem SSD", "128GB em notebook", "tela 13.3", "smartphone"), marque como "irregular" citando o item do Anexo Único descumprido.
+   - Se a especificação na descrição abreviada da NF-e comprovar claramente que NÃO atende ao mínimo (ex.: "4GB RAM" no total, "128GB em notebook", "tela 13.3", "smartphone"), marque como "irregular" citando o item do Anexo Único descumprido.
+   - Para peças individuais de um desktop montado (componentRole != "complete"), NUNCA rejeite uma peça isolada apenas porque ela não possui os outros componentes do computador — valide se o CONJUNTO da nota fiscal possui os 4 itens essenciais (CPU, placa-mãe, memória RAM e armazenamento).
    - Se a NF-e não detalhar sub-especificações secundárias (como Bluetooth ou webcam), não invente erro fatal — registre um alerta de conferência ("alerta") e use "em_analise" se houver dúvida técnica relevante ou "regular" se o modelo conhecido e os dados principais (categoria, data, CPF, valor, CPU/RAM/SSD/tela) estiverem conformes.
    - Sempre extraia separadamente o campo "manufacturer" (fabricante/marca) e o campo "model" (modelo comercial ou código exato do fabricante) de cada item elegível para conferência de datasheet e lista de modelos autorizados.
    - Jamais invente números de CPF, CNPJ ou chave de acesso que não estejam visíveis no documento.
@@ -580,6 +600,64 @@ function computeEligibleWithTaxesServer(
   return eligibleSum;
 }
 
+const VALID_COMPONENT_ROLES_SERVER = [
+  'complete',
+  'cpu',
+  'motherboard',
+  'ram',
+  'storage',
+  'psu',
+  'case',
+  'gpu',
+  'cooler',
+  'network_adapter',
+] as const;
+
+type ServerComponentRole = (typeof VALID_COMPONENT_ROLES_SERVER)[number];
+
+function inferDesktopComponentRoleServer(item: {
+  category: string;
+  componentRole?: string;
+  description: string;
+  brandModel: string;
+}): ServerComponentRole | null {
+  if (item.category !== 'desktop') return null;
+  const rawRole = String(item.componentRole || '').toLowerCase();
+  if (VALID_COMPONENT_ROLES_SERVER.includes(rawRole as ServerComponentRole)) {
+    return rawRole as ServerComponentRole;
+  }
+
+  const text = `${item.description || ''} ${item.brandModel || ''}`
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+
+  if (
+    /\b(computador\s+desktop|desktop\s+completo|pc\s+completo|pc\s+montado|all[\s-]*in[\s-]*one|mini[\s-]*pc|\bsff\b|optiplex|thinkcentre|prodesk|vostro\s+desktop|ideacentre)\b/.test(
+      text
+    )
+  ) {
+    return 'complete';
+  }
+
+  const mentionsCpu = /\b(core\s*i[3579]|ryzen\s*[3579]|processador|intel\s+i[3579]|athlon|xeon)\b/.test(text);
+  const mentionsRam = /\b(\d+\s*gb\s*(?:de\s*)?(?:ram|ddr[345])|ddr[345]|memoria\s+ram)\b/.test(text);
+  const mentionsStorage = /\b(\d+\s*(?:gb|tb)\s*(?:ssd|nvme|hdd)|ssd\s*\d+|nvme\s*\d+|hd\s*\d+\s*tb)\b/.test(text);
+  if (mentionsCpu && mentionsRam && mentionsStorage) return 'complete';
+
+  if (/\b(placa[\s-]*mae|motherboard|mainboard|mobo)\b/.test(text)) return 'motherboard';
+  if (/\b(placa\s+de\s+video|gpu|geforce|rtx\s*\d{3,4}|gtx\s*\d{3,4}|radeon\s*rx|vga\s+pci)\b/.test(text)) return 'gpu';
+  if (/\b(fonte\s+(?:de\s+alimenta|atx|modular|real|pfc|80\s*plus|\d{3,4}\s*w)|psu|fonte\s+\d{3,4}w)\b/.test(text)) return 'psu';
+  if (/\b(gabinete|chassis|mid[\s-]*tower|full[\s-]*tower|mini[\s-]*tower)\b/.test(text)) return 'case';
+  if (/\b(water[\s-]*cooler|air[\s-]*cooler|cooler\s+para\s+processador|cooler\s+cpu|ventoinha|fan\s+\d{2,3}\s*mm)\b/.test(text)) return 'cooler';
+  if (/\b(placa\s+de\s+rede|adaptador\s*(?:wi[\s-]*fi|ethernet|pci[\s-]*e))\b/.test(text)) return 'network_adapter';
+  if (/\b(ssd|nvme|m\.2|hdd|disco\s+rigido|hd\s+interno|hd\s+sata)\b/.test(text)) return 'storage';
+  if (/\b(memoria\s*(?:ram|ddr[345])?|ddr[345]\b|udimm|dimm)\b/.test(text) && !mentionsCpu) return 'ram';
+  if (/\b(processador|cpu\b|core\s*i[3579]|ryzen\s*[3579]|athlon|celeron|pentium|xeon)\b/.test(text)) return 'cpu';
+
+  return 'complete';
+}
+
 function normalizeAnalysisResult(raw: unknown) {
   const data = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const validCategories = ['notebook', 'desktop', 'tablet', 'periferico_desktop', 'nao_permitido'] as const;
@@ -587,7 +665,7 @@ function normalizeAnalysisResult(raw: unknown) {
   const validRuleStatus = ['ok', 'alerta', 'falha'] as const;
 
   const rawItems = Array.isArray(data.items) ? data.items : [];
-  const items = rawItems.slice(0, 20).map((it) => {
+  const items = rawItems.slice(0, 30).map((it) => {
     const obj = (it && typeof it === 'object' ? it : {}) as Record<string, unknown>;
     const cat = String(obj.category || 'nao_permitido').toLowerCase();
     const description = String(obj.description || '');
@@ -601,9 +679,19 @@ function normalizeAnalysisResult(raw: unknown) {
     const resolvedCategory = validCategories.includes(cat as (typeof validCategories)[number])
       ? (cat as (typeof validCategories)[number])
       : 'nao_permitido';
+    const resolvedRole =
+      resolvedCategory === 'desktop'
+        ? inferDesktopComponentRoleServer({
+            category: resolvedCategory,
+            componentRole: String(obj.componentRole || ''),
+            description,
+            brandModel,
+          }) ?? 'complete'
+        : undefined;
     return {
       description,
       category: resolvedCategory,
+      componentRole: resolvedRole,
       manufacturer: inferred.manufacturer,
       model: inferred.model,
       brandModel: brandModel || `${inferred.manufacturer} ${inferred.model}`.trim(),
@@ -695,6 +783,7 @@ Responda APENAS com um objeto JSON válido (sem texto extra antes ou depois), se
     {
       "description": "string",
       "category": "notebook" | "desktop" | "tablet" | "periferico_desktop" | "nao_permitido",
+      "componentRole": "complete" | "cpu" | "motherboard" | "ram" | "storage" | "psu" | "case" | "gpu" | "cooler" | "network_adapter",
       "manufacturer": "string",
       "model": "string",
       "brandModel": "string",
@@ -1057,6 +1146,12 @@ async function startServer() {
     const rawBase64 = fileBase64.includes(',')
       ? fileBase64.slice(fileBase64.indexOf(',') + 1)
       : fileBase64;
+    const headerBytes = Buffer.from(rawBase64.slice(0, 16), 'base64').toString('ascii');
+    if (!headerBytes.startsWith('%PDF-')) {
+      return res.status(400).json({
+        error: 'Formato inválido. O arquivo enviado não é um PDF válido.',
+      });
+    }
     const dataUrl = `data:${mimeType};base64,${rawBase64}`;
 
     const systemInstruction = buildSystemInstruction({
@@ -1084,10 +1179,11 @@ async function startServer() {
       } else {
         providerUsed = 'gemini';
         modelUsed = 'gemini-helium';
-        const mediaBlock =
-          mimeType === 'application/pdf'
-            ? { type: 'document' as const, mime_type: mimeType, data: rawBase64 }
-            : { type: 'image' as const, mime_type: mimeType, data: rawBase64 };
+        const mediaBlock = {
+          type: 'document' as const,
+          mime_type: 'application/pdf' as const,
+          data: rawBase64,
+        };
 
         const interaction = await ai.interactions.create({
           model: 'gemini-helium',
@@ -1128,6 +1224,10 @@ async function startServer() {
 
       for (const item of result.items) {
         if (item.category === 'nao_permitido' || item.category === 'periferico_desktop') continue;
+        // Skip whole-PC catalog/datasheet checks for individual custom-built desktop components
+        if (item.category === 'desktop' && item.componentRole && item.componentRole !== 'complete') {
+          continue;
+        }
 
         const catalogHit = findAuthorizedCatalogMatch(item, authorizedModels);
         if (catalogHit) {
@@ -1200,10 +1300,92 @@ async function startServer() {
 
       result.datasheetSearchUsed = datasheetSearchUsed;
 
-      // Determine whether a Desktop is available (in this NF-e or previously submitted by the user)
-      const invoiceHasEligibleDesktop = result.items.some(
-        (it) => it.category === 'desktop' && it.eligible
+      // Evaluate custom-built desktop (peças de desktop na mesma NF-e)
+      const hasCompleteDesktopOnInvoice = result.items.some(
+        (it) =>
+          it.category === 'desktop' &&
+          (!it.componentRole || it.componentRole === 'complete') &&
+          it.eligible
       );
+      const desktopPartItems = result.items.filter(
+        (it) => it.category === 'desktop' && it.componentRole && it.componentRole !== 'complete'
+      );
+      const isCustomBuild = !hasCompleteDesktopOnInvoice && desktopPartItems.length > 0;
+      const customPartsPresent = {
+        cpu: desktopPartItems.some((it) => it.componentRole === 'cpu'),
+        motherboard: desktopPartItems.some((it) => it.componentRole === 'motherboard'),
+        ram: desktopPartItems.some((it) => it.componentRole === 'ram'),
+        storage: desktopPartItems.some((it) => it.componentRole === 'storage'),
+        psu: desktopPartItems.some((it) => it.componentRole === 'psu'),
+        case: desktopPartItems.some((it) => it.componentRole === 'case'),
+      };
+      const missingEssentialLabels: string[] = [];
+      if (isCustomBuild) {
+        if (!customPartsPresent.cpu) missingEssentialLabels.push('Processador (CPU)');
+        if (!customPartsPresent.motherboard) missingEssentialLabels.push('Placa-mãe');
+        if (!customPartsPresent.ram) missingEssentialLabels.push('Memória RAM');
+        if (!customPartsPresent.storage) missingEssentialLabels.push('Armazenamento (SSD/HD)');
+      }
+      const isCustomBuildFunctional = isCustomBuild && missingEssentialLabels.length === 0;
+      const addedDesktopBuildIssues: string[] = [];
+      let customBuildResolvedItemIssues = false;
+
+      if (isCustomBuildFunctional) {
+        customBuildResolvedItemIssues = true;
+        for (const part of desktopPartItems) {
+          const onlyWholePcComplaint =
+            part.issues.length === 0 ||
+            part.issues.every((iss) =>
+              /pe[cç]a|componente|avuls|isolad|sozinho|incomplet|teclado|mouse|monitor|sistema\s+operacional|\bso\b|wi-?fi|bluetooth|usb|hdmi|garantia|ssd|ram/i.test(
+                iss
+              ) &&
+              !/incompat[ií]vel|queimad|usad[oa]|inferior|abaixo|4\s*gb/i.test(iss)
+            );
+          if (part.eligible || onlyWholePcComplaint) {
+            part.eligible = true;
+            part.issues.forEach((iss) => resolvedItemIssues.add(iss.toLowerCase()));
+            part.issues = [];
+          }
+        }
+        result.checkedRules.push({
+          rule: 'Desktop Montado (Itens Essenciais)',
+          status: 'ok',
+          detail:
+            'A NF-e contém os componentes essenciais para funcionamento do desktop: Processador (CPU), Placa-mãe, Memória RAM e Armazenamento (SSD/HD). Peças elegíveis aceitas.',
+        });
+        if (!customPartsPresent.psu || !customPartsPresent.case) {
+          const missingOpt = [
+            !customPartsPresent.psu ? 'fonte de alimentação' : '',
+            !customPartsPresent.case ? 'gabinete' : '',
+          ]
+            .filter(Boolean)
+            .join(' e ');
+          result.checkedRules.push({
+            rule: 'Componentes Complementares do Gabinete',
+            status: 'alerta',
+            detail: `Atenção: ${missingOpt} não consta(m) nesta NF-e. Confirme que o servidor já possui o(s) item(ns) para montagem.`,
+          });
+        }
+      } else if (isCustomBuild && missingEssentialLabels.length > 0) {
+        const missingMsg = `Desktop montado incompleto: faltam itens essenciais para o funcionamento (${missingEssentialLabels.join(', ')}).`;
+        addedDesktopBuildIssues.push(missingMsg);
+        for (const part of desktopPartItems) {
+          part.eligible = false;
+          if (!part.issues.some((i) => i.includes('Desktop montado incompleto'))) {
+            part.issues = [missingMsg];
+          }
+        }
+        result.checkedRules.push({
+          rule: 'Desktop Montado (Itens Essenciais)',
+          status: 'falha',
+          detail: missingMsg,
+        });
+      }
+
+      // Determine whether a functional Desktop is available (in this NF-e or previously submitted by the user)
+      const invoiceHasEligibleDesktop =
+        hasCompleteDesktopOnInvoice ||
+        (isCustomBuildFunctional && desktopPartItems.some((it) => it.eligible));
       const desktopSatisfied = invoiceHasEligibleDesktop || Boolean(hasExistingDesktop);
 
       // Apply mandatory Desktop rule to optional desktop peripherals
@@ -1228,7 +1410,7 @@ async function startServer() {
             item.eligible = false;
             item.peripheralPendingDesktop = true;
             item.issues = [
-              'Periférico não é elegível sozinho: é obrigatório enviar uma NF-e contendo um computador Desktop para liberar e somar o valor.',
+              'Periférico não é elegível sozinho: é obrigatório enviar uma NF-e contendo um computador Desktop (completo ou montado com CPU, placa-mãe, memória RAM e armazenamento) para liberar e somar o valor.',
             ];
             hasStandalonePendingPeripheral = true;
           }
@@ -1251,17 +1433,21 @@ async function startServer() {
           rule: 'Obrigatoriedade de Desktop (Periféricos)',
           status: 'alerta',
           detail:
-            'Periférico(s) elegível(is) identificado(s), porém não são elegíveis sozinhos. Envie uma NF-e com computador Desktop para somar o valor na cota.',
+            'Periférico(s) elegível(is) identificado(s), porém não são elegíveis sozinhos. Envie uma NF-e com computador Desktop (completo ou montado com CPU, placa-mãe, memória e armazenamento) para somar o valor na cota.',
         });
       }
 
       // Determine whether every primary equipment item on this invoice was validated
       const eligibleCategoryItems = result.items.filter(
-        (it) => it.category !== 'nao_permitido' && it.category !== 'periferico_desktop'
+        (it) =>
+          it.category !== 'nao_permitido' &&
+          it.category !== 'periferico_desktop' &&
+          !(it.category === 'desktop' && it.componentRole && it.componentRole !== 'complete')
       );
       const allEligibleValidated =
-        eligibleCategoryItems.length > 0 &&
-        eligibleCategoryItems.every((it) => it.approvedByCatalog || it.newlyApprovedForCatalog);
+        isCustomBuildFunctional ||
+        (eligibleCategoryItems.length > 0 &&
+          eligibleCategoryItems.every((it) => it.approvedByCatalog || it.newlyApprovedForCatalog));
 
       // Reconcile top-level issues & checkedRules while preserving real fiscal/document errors
       const keptFiscalIssues = result.issues.filter((iss) => {
@@ -1270,6 +1456,14 @@ async function startServer() {
         if (allEligibleValidated && isTechnicalSpecIssue(iss)) return false;
         if (isTaxOrExceedingQuotaIssue(iss)) return false;
         if (
+          customBuildResolvedItemIssues &&
+          /pe[cç]as?\s+(?:avuls|isolad|separad)|componente.*(?:avuls|isolad|n[aã]o\s+permitid)|montad[oa]|sem\s+(?:monitor|teclado|mouse|sistema\s+operacional|so\b|wi-?fi)|desktop\s+incompleto/i.test(
+            iss
+          )
+        ) {
+          return false;
+        }
+        if (
           (hasUnlockedPeripheral || hasStandalonePendingPeripheral) &&
           /monitor\s+avulso|teclado|mouse|perif[eé]ric[oa].*(?:avuls|isolad|n[aã]o\s+permitid|desktop)/i.test(iss)
         ) {
@@ -1277,9 +1471,25 @@ async function startServer() {
         }
         return true;
       });
-      const finalIssues = Array.from(new Set([...keptFiscalIssues, ...addedDatasheetIssues]));
+      const finalIssues = Array.from(
+        new Set([...keptFiscalIssues, ...addedDatasheetIssues, ...addedDesktopBuildIssues])
+      );
 
       result.checkedRules = result.checkedRules.map((r) => {
+        if (
+          customBuildResolvedItemIssues &&
+          r.status !== 'ok' &&
+          /pe[cç]a|componente|montad|categoria|especifica|teclado|mouse|monitor|sistema\s+operacional|\bso\b|wi-?fi/i.test(
+            `${r.rule} ${r.detail}`
+          ) &&
+          !/cpf|cnpj|data|emiss[aã]o|titular|chave|duplic|prazo/i.test(`${r.rule} ${r.detail}`)
+        ) {
+          return {
+            rule: r.rule,
+            status: 'ok' as const,
+            detail: 'Peças validadas como conjunto funcional de desktop montado.',
+          };
+        }
         if (allEligibleValidated && r.status !== 'ok' && isTechnicalSpecRule(r.rule, r.detail)) {
           return {
             rule: r.rule,
@@ -1306,7 +1516,10 @@ async function startServer() {
       const combinedWithExisting = eligibleWithTaxes + (Number(existingEligibleAmount) || 0);
 
       result.issues = finalIssues;
-      if (hasStandalonePendingPeripheral && !hasAnyEligibleItem && finalIssues.length === 0 && !hasAnyRuleFailure) {
+      if (isCustomBuild && missingEssentialLabels.length > 0) {
+        result.recommendedStatus = 'irregular';
+        result.compliant = false;
+      } else if (hasStandalonePendingPeripheral && !hasAnyEligibleItem && finalIssues.length === 0 && !hasAnyRuleFailure) {
         result.recommendedStatus = 'em_analise';
         result.compliant = false;
         const pendingDesktopMsg =
@@ -1315,10 +1528,16 @@ async function startServer() {
           result.summary = `${result.summary.trim()}${pendingDesktopMsg}`;
         }
       } else if (finalIssues.length === 0 && hasAnyEligibleItem && !hasAnyDisqualifiedItem && !hasAnyRuleFailure) {
-        if (allEligibleValidated || hasUnlockedPeripheral) {
+        if (allEligibleValidated || hasUnlockedPeripheral || isCustomBuildFunctional) {
           result.recommendedStatus = 'regular';
           result.compliant = true;
-          if (allEligibleValidated) {
+          if (isCustomBuildFunctional) {
+            const buildNote =
+              ' Desktop montado validado com todos os itens essenciais (CPU, placa-mãe, memória RAM e armazenamento).';
+            if (!result.summary.includes('Desktop montado validado')) {
+              result.summary = `${result.summary.trim()}${buildNote}`;
+            }
+          } else if (allEligibleValidated) {
             const confirmationNote =
               ' Especificações técnicas confirmadas sem pendências (lista oficial / datasheet do fabricante).';
             if (!result.summary.includes('confirmadas sem pendências')) {

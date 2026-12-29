@@ -665,11 +665,6 @@ function detectJsPdfImageFormat(dataUrl: string): 'JPEG' | 'PNG' | 'WEBP' {
   return 'JPEG';
 }
 
-function sanitizeCpfForPath(cpf: string): string {
-  const digits = (cpf || '').replace(/\D/g, '');
-  return digits.length >= 11 ? digits.slice(0, 11) : digits || 'sem_cpf';
-}
-
 function appendSubmissionDetailAndInvoicePages(
   doc: jsPDF,
   sub: Submission,
@@ -787,10 +782,6 @@ function appendSubmissionDetailAndInvoicePages(
     notesRows.push([`Override Manual (${sub.overrideByEmail})`, sub.overrideReason]);
   }
   notesRows.push([
-    'Pasta no Google Drive',
-    `prestacao de contas / ${sanitizeCpfForPath(sub.userCpf)}${sub.driveFolderUrl ? `\n${sub.driveFolderUrl}` : ''}`,
-  ]);
-  notesRows.push([
     'Termo de Adesão (Art. 5º)',
     sub.termAccepted
       ? `Aceito digitalmente em ${formatDateTimeBR(sub.termAcceptedAt)}`
@@ -819,7 +810,7 @@ function appendSubmissionDetailAndInvoicePages(
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8);
   doc.text(
-    `Servidor: ${sub.userName} (${sub.userCpf || 'CPF não informado'})  |  Pasta Drive: prestacao de contas/${sanitizeCpfForPath(sub.userCpf)}`,
+    `Servidor: ${sub.userName} (${sub.userCpf || 'CPF não informado'})`,
     margin,
     15.5
   );
@@ -828,16 +819,8 @@ function appendSubmissionDetailAndInvoicePages(
   doc.setTextColor(30, 41, 59);
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8);
-  doc.text(`Arquivo: ${sub.fileName || 'nota-fiscal'}  |  Hash SHA-256: ${(sub.fileHash || '—').slice(0, 48)}`, margin, invY);
+  doc.text(`Arquivo: ${sub.fileName || 'nota-fiscal.pdf'}  |  Hash SHA-256: ${(sub.fileHash || '—').slice(0, 48)}`, margin, invY);
   invY += 5;
-  if (sub.driveFileUrl) {
-    doc.setTextColor(11, 78, 162);
-    doc.textWithLink(`Abrir arquivo original no Google Drive: ${sub.driveFileUrl}`, margin, invY, {
-      url: sub.driveFileUrl,
-    });
-    doc.setTextColor(30, 41, 59);
-    invY += 6;
-  }
 
   const imageToEmbed = invoiceDataUrl || sub.previewThumbnail || '';
   if (imageToEmbed && imageToEmbed.startsWith('data:image/')) {
@@ -857,7 +840,7 @@ function appendSubmissionDetailAndInvoicePages(
     } catch {
       doc.setFontSize(9);
       doc.text(
-        'Não foi possível renderizar a prévia da imagem neste PDF. Consulte o arquivo original no link do Google Drive acima.',
+        'Não foi possível renderizar a prévia da imagem neste PDF.',
         margin,
         invY + 8
       );
@@ -865,67 +848,17 @@ function appendSubmissionDetailAndInvoicePages(
   } else {
     doc.setDrawColor(203, 213, 225);
     doc.setFillColor(248, 250, 252);
-    doc.roundedRect(margin, invY + 4, pageWidth - margin * 2, 40, 2, 2, 'FD');
+    doc.roundedRect(margin, invY + 4, pageWidth - margin * 2, 34, 2, 2, 'FD');
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(10);
-    doc.text('Comprovante armazenado em formato PDF ou sem prévia de imagem local.', margin + 6, invY + 18);
+    doc.text('Comprovante registrado em formato PDF.', margin + 6, invY + 18);
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(8.5);
     doc.text(
-      `Consulte o arquivo integral "${sub.fileName || 'nota-fiscal.pdf'}" na pasta Google Drive "prestacao de contas/${sanitizeCpfForPath(sub.userCpf)}".`,
+      `Arquivo: "${sub.fileName || 'nota-fiscal.pdf'}"  |  Protocolo: ${sub.protocol}`,
       margin + 6,
       invY + 26
     );
-    if (sub.driveFileUrl) {
-      doc.setTextColor(11, 78, 162);
-      doc.textWithLink(sub.driveFileUrl, margin + 6, invY + 34, { url: sub.driveFileUrl });
-      doc.setTextColor(30, 41, 59);
-    }
-  }
-
-  // List additional files stored in Drive (complementos do fabricante)
-  if (sub.driveFiles && sub.driveFiles.length > 0) {
-    const extraY = pageHeight - 42;
-    if (imageToEmbed && imageToEmbed.startsWith('data:image/')) {
-      // Append cleanly on a footer/reference table on a new page if many files
-      doc.addPage();
-      doc.setFillColor(9, 62, 130);
-      doc.rect(0, 0, pageWidth, 16, 'F');
-      doc.setTextColor(255, 255, 255);
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(10.5);
-      doc.text(`ARQUIVOS ARMAZENADOS NO GOOGLE DRIVE — ${sub.protocol}`, margin, 10.5);
-
-      autoTable(doc, {
-        startY: 22,
-        head: [['Arquivo', 'Tipo', 'Data de Envio', 'Link Google Drive']],
-        body: sub.driveFiles.map((f) => [
-          f.name,
-          f.kind === 'nota_fiscal' ? 'Nota Fiscal' : 'Complemento Fabricante',
-          formatDateTimeBR(f.uploadedAt),
-          f.webViewLink,
-        ]),
-        theme: 'striped',
-        headStyles: { fillColor: [11, 78, 162], textColor: 255, fontSize: 8 },
-        bodyStyles: { fontSize: 7.2, textColor: [30, 41, 59] },
-        margin: { left: margin, right: margin },
-      });
-    } else {
-      autoTable(doc, {
-        startY: Math.min(invY + 52, extraY),
-        head: [['Arquivo no Google Drive', 'Tipo', 'Data de Envio', 'Link']],
-        body: sub.driveFiles.map((f) => [
-          f.name,
-          f.kind === 'nota_fiscal' ? 'Nota Fiscal' : 'Complemento Fabricante',
-          formatDateTimeBR(f.uploadedAt),
-          f.webViewLink,
-        ]),
-        theme: 'striped',
-        headStyles: { fillColor: [11, 78, 162], textColor: 255, fontSize: 8 },
-        bodyStyles: { fontSize: 7.2, textColor: [30, 41, 59] },
-        margin: { left: margin, right: margin },
-      });
-    }
   }
 }
 

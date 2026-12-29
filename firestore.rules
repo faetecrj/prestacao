@@ -154,7 +154,7 @@ service cloud.firestore {
         && data.eligibleAmount is number && data.eligibleAmount >= 0 && data.eligibleAmount <= 500000
         && data.reimbursementAmount is number && data.reimbursementAmount >= 0 && data.reimbursementAmount <= 5000
         && data.refundDue is number && data.refundDue >= 0 && data.refundDue <= 5000
-        && data.items is list && data.items.size() <= 10
+        && data.items is list && data.items.size() <= 30
         && (data.items.size() == 0 || data.items[0] is map)
         && data.aiAnalysis is map
         && data.termAccepted is bool

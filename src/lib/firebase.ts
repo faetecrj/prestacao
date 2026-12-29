@@ -45,7 +45,6 @@ export async function getAuthIdToken(): Promise<string | null> {
 
 const provider = new GoogleAuthProvider();
 provider.addScope('https://www.googleapis.com/auth/gmail.send');
-provider.addScope('https://www.googleapis.com/auth/drive.file');
 provider.setCustomParameters({
   prompt: 'select_account',
 });
@@ -157,7 +156,7 @@ export async function reauthenticateForGoogleWorkspace(): Promise<string> {
   }
   const credential = GoogleAuthProvider.credentialFromResult(result);
   if (!credential?.accessToken) {
-    throw new Error('Não foi possível obter autorização temporária para acessar Gmail/Google Drive.');
+    throw new Error('Não foi possível obter autorização temporária para acessar o Gmail.');
   }
   cachedAccessToken = credential.accessToken;
   return cachedAccessToken;

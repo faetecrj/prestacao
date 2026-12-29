@@ -24,7 +24,9 @@ import {
   computeInvoiceEligibleWithTaxes,
   computeSubmissionEndDate,
   computeUserPortfolioSummary,
+  evaluateDesktopBuildCompleteness,
   extractDomainUnit,
+  inferDesktopComponentRole,
   isPeripheralEligibleWithDesktop,
   makeModelDocId,
   normalizeModelKey,
@@ -83,6 +85,9 @@ function sanitizeSubmissionItem(it: InvoiceItem): InvoiceItem {
     datasheetSpecs: clamp(it.datasheetSpecs, 950),
     newlyApprovedForCatalog: Boolean(it.newlyApprovedForCatalog),
     peripheralPendingDesktop: Boolean(it.peripheralPendingDesktop),
+    ...(it.category === 'desktop'
+      ? { componentRole: inferDesktopComponentRole(it) ?? 'complete' }
+      : {}),
   };
 }
 
@@ -450,14 +455,28 @@ export async function createSubmission(payload: CreateSubmissionPayload): Promis
   }
 
   const safeQuota = Math.min(5000, Math.max(0, Number(quotaAmount) || 5000));
-  const existingHasDesktop = existingSubmissions.some((s) =>
-    (s.items || []).some((it) => it.category === 'desktop' && it.eligible)
-  );
-  const invoiceHasDesktop = items.some((i) => i.category === 'desktop' && i.eligible);
+  const existingHasDesktop = existingSubmissions.some((s) => {
+    const subItems = s.items || [];
+    return (
+      evaluateDesktopBuildCompleteness(subItems).isFunctional &&
+      subItems.some((it) => it.category === 'desktop' && it.eligible)
+    );
+  });
+  const invoiceDesktopEval = evaluateDesktopBuildCompleteness(items);
+  const invoiceHasDesktop =
+    invoiceDesktopEval.isFunctional &&
+    items.some((i) => i.category === 'desktop' && i.eligible);
   const desktopSatisfied = invoiceHasDesktop || existingHasDesktop;
 
-  // Normalize peripheral flags cleanly against Desktop availability
+  // Normalize desktop component & peripheral flags cleanly
   const reconciledItems = items.map((it) => {
+    if (it.category === 'desktop' && invoiceDesktopEval.isCustomBuild && !invoiceDesktopEval.isFunctional) {
+      return {
+        ...it,
+        eligible: false,
+        componentRole: inferDesktopComponentRole(it) ?? 'complete',
+      };
+    }
     if (it.category !== 'periferico_desktop') return it;
     if (isPeripheralEligibleWithDesktop(it)) {
       if (desktopSatisfied) {
@@ -521,7 +540,7 @@ export async function createSubmission(payload: CreateSubmissionPayload): Promis
 
   const subId = makeSafeId('sub');
   const protocol = makeProtocol();
-  const safeItems = reconciledItems.slice(0, 10).map(sanitizeSubmissionItem);
+  const safeItems = reconciledItems.slice(0, 30).map(sanitizeSubmissionItem);
 
   const docData = {
     id: subId,
@@ -853,7 +872,7 @@ export async function submitAppeal(
       updatePayload.eligibleAmount = Math.min(500000, Math.max(0, eligibleAmount));
       updatePayload.reimbursementAmount = Math.min(5000, Math.max(0, reimbursementAmount));
       updatePayload.refundDue = Math.min(5000, Math.max(0, refundDue));
-      updatePayload.items = newItems.slice(0, 10).map(sanitizeSubmissionItem);
+      updatePayload.items = newItems.slice(0, 30).map(sanitizeSubmissionItem);
       updatePayload.aiAnalysis = {
         compliant: Boolean(newAnalysis.compliant && newAnalysis.issues.length === 0),
         recommendedStatus: newAnalysis.recommendedStatus,
